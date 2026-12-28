@@ -15,6 +15,7 @@
 //!   `send_wrapper` provides both soundly for this single-threaded target
 //!   (runtime-checked — a cross-thread touch panics instead of racing).
 
+use redb::BackendError;
 use send_wrapper::SendWrapper;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -29,8 +30,8 @@ impl std::fmt::Debug for OpfsBackend {
     }
 }
 
-fn io_err(op: &str, e: JsValue) -> std::io::Error {
-    std::io::Error::other(format!("opfs {op}: {e:?}"))
+fn io_err(op: &str, e: JsValue) -> BackendError {
+    std::io::Error::other(format!("opfs {op}: {e:?}")).into()
 }
 
 impl OpfsBackend {
@@ -83,14 +84,14 @@ impl OpfsBackend {
 }
 
 impl redb::StorageBackend for OpfsBackend {
-    fn len(&self) -> Result<u64, std::io::Error> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.handle
             .get_size()
             .map(|s| s as u64)
             .map_err(|e| io_err("getSize", e))
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         let mut done = 0usize;
         while done < out.len() {
             let opts = web_sys::FileSystemReadWriteOptions::new();
@@ -103,14 +104,15 @@ impl redb::StorageBackend for OpfsBackend {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "opfs read past end of file",
-                ));
+                )
+                .into());
             }
             done += n;
         }
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         // OPFS truncate both shrinks and zero-extends — matching the trait's
         // "new positions must be zero" contract.
         self.handle
@@ -118,11 +120,11 @@ impl redb::StorageBackend for OpfsBackend {
             .map_err(|e| io_err("truncate", e))
     }
 
-    fn sync_data(&self) -> Result<(), std::io::Error> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         self.handle.flush().map_err(|e| io_err("flush", e))
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut done = 0usize;
         while done < data.len() {
             let opts = web_sys::FileSystemReadWriteOptions::new();
@@ -135,14 +137,15 @@ impl redb::StorageBackend for OpfsBackend {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "opfs write made no progress",
-                ));
+                )
+                .into());
             }
             done += n;
         }
         Ok(())
     }
 
-    fn close(&self) -> Result<(), std::io::Error> {
+    fn close(&self) -> Result<(), BackendError> {
         self.handle.close();
         Ok(())
     }

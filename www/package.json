@@ -13,13 +13,13 @@
     "e2e": "npm run build && node e2e/smoke.mjs"
   },
   "dependencies": {
-    "@xyflow/react": "^12",
+    "@xyflow/react": "^13",
     "react": "^19",
     "react-dom": "^19",
     "swagger-ui-dist": "^5.34.1"
   },
   "devDependencies": {
-    "@testing-library/jest-dom": "^7",
+    "@testing-library/jest-dom": "^8",
     "@testing-library/react": "^16",
     "@vitejs/plugin-react": "^6.2.1",
     "axe-core": "^4.14.0",

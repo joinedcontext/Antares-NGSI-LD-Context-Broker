@@ -280,6 +280,7 @@ fn shared_tls_config() -> Result<rumqttc::TlsConfiguration, NgsiError> {
             .ok()?;
         // the builder takes the process's crypto provider and panics
         // without one; contained like the store itself
+        #[allow(deprecated)] // `builder()`: the process's provider is the one wanted
         std::panic::catch_unwind(|| {
             rumqttc::TlsConfiguration::Rustls(std::sync::Arc::new(
                 rustls::ClientConfig::builder()

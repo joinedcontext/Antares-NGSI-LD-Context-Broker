@@ -28,7 +28,7 @@ if ! "$BIN/wasm-bindgen" --version 2>/dev/null | grep -q "$WBG_VER"; then
   cp "$TMP/wasm-bindgen-${WBG_VER}-${WBG_ARCH}/wasm-bindgen" "$BIN/"
 fi
 
-BINARYEN_VER=123
+BINARYEN_VER=133
 if ! "$BIN/wasm-opt" --version 2>/dev/null | grep -q "version ${BINARYEN_VER}"; then
   curl -sSfL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VER}/binaryen-version_${BINARYEN_VER}-${BINARYEN_ARCH}.tar.gz" \
     | tar xz -C "$TMP"
