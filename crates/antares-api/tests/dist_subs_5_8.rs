@@ -1184,9 +1184,9 @@ async fn clause_6_3_18_forwarded_copy_extends_the_via_chain() {
 
 /// 6.3.18: the Via header exists "to avoid infinite loops". A forwarded
 /// Subscription copy whose chain already names THIS broker has looped back
-/// (two mutually registered brokers, 5.8.1.4): it is stored and serves
-/// locally, but produces NO further forwarded copy — otherwise each round
-/// trip creates two more Subscriptions without bound.
+/// (two mutually registered brokers, 5.8.1.4): it is refused with 508
+/// (TS 104 175 9.7), so it is neither stored nor forwarded again —
+/// otherwise each round trip creates two more Subscriptions without bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn clause_6_3_18_a_looped_copy_is_not_reforwarded() {
     allow_private();
@@ -1226,8 +1226,8 @@ async fn clause_6_3_18_a_looped_copy_is_not_reforwarded() {
     .await;
     assert_eq!(
         status,
-        StatusCode::CREATED,
-        "the looped copy still serves locally: {body}"
+        StatusCode::LOOP_DETECTED,
+        "the copy is refused where the loop closes: {body}"
     );
     // positive control second: a fresh Subscription with no chain forwards,
     // which also brackets the wait — by the time the control's copy arrives,

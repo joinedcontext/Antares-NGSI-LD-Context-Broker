@@ -357,8 +357,9 @@ pub(crate) fn shown<'a>(
     }
 }
 
-/// `q` read with the request's `expandValues`, `jsonKeys` and
-/// `langProperties` (TS 104 175 7.2.3.2).
+/// `q` read with the request's `expandValues` and `jsonKeys` (TS 104 175
+/// 7.2.3.2) and `langProperties`, which the ETSI suite sends (019_26)
+/// though the text does not define it.
 pub(crate) fn value_lists(
     q: antares_ql::QNode,
     params: &HashMap<String, String>,

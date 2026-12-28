@@ -72,6 +72,11 @@ pub fn paginate_pre_accept(
 /// the last id shown instead of skipping `offset` rows; the Link still
 /// carries `offset`, so the page numbers a client reads stay true.
 pub(crate) const CURSOR: &str = "cursor";
+
+/// The parameter that names the EntityMap a page is read from, in the Links
+/// of a query that uses one: 6.4.7.2 of TS 104 176 has the client dereference
+/// the Link alone, so the map cannot be left to a header it would have to add.
+pub(crate) const MAP_REF: &str = "entityMapId";
 /// The longest cursor read: an Entity id is at most 256 bytes as hex, plus
 /// the tag.
 const CURSOR_MAX: usize = 1024;
@@ -199,8 +204,8 @@ pub(crate) fn with_next_cursor(
     let cursor = encode_cursor(view, tenant, &next, last);
     links
         .into_iter()
-        .map(|l| match l.split_once(">; rel=\"next\"") {
-            Some((target, rest)) => format!("{target}&{CURSOR}={cursor}>; rel=\"next\"{rest}"),
+        .map(|l| match l.split_once(">;rel=\"next\"") {
+            Some((target, rest)) => format!("{target}&{CURSOR}={cursor}>;rel=\"next\"{rest}"),
             None => l,
         })
         .collect()
@@ -299,7 +304,7 @@ pub(crate) fn page_links(
         // ... and its value shall be exactly equal to the media type resulting
         // from the original request" — for EVERY media type.
         format!(
-            "<{path}?{}>; rel=\"{rel}\";type=\"{}\"",
+            "<{path}?{}>;rel=\"{rel}\";type=\"{}\"",
             qp.join("&"),
             link_media_type(accept)
         )
@@ -351,7 +356,7 @@ fn paginate_impl(
         qp.push(format!("offset={off}"));
         let ty = link_media_type(accept);
         links.push(format!(
-            "<{path}?{}>; rel=\"{rel}\";type=\"{ty}\"",
+            "<{path}?{}>;rel=\"{rel}\";type=\"{ty}\"",
             qp.join("&")
         ));
     };
@@ -752,7 +757,12 @@ pub(crate) fn query_doc_params(
                 // Table 5.2.33-1: type is the mandatory selector member (a
                 // 4.17 type selection, "*" allowed)
                 match e.get("type") {
-                    Some(Value::String(s)) if !s.is_empty() => types.push(s.clone()),
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        if s != "*" {
+                            antares_ql::check_type_selection(s)?;
+                        }
+                        types.push(s.clone());
+                    }
                     _ => return Err(bad("EntitySelector requires type (5.2.33)".into())),
                 }
                 // id: "String or String[]", valid URI(s)
@@ -826,6 +836,8 @@ pub(crate) fn query_doc_params(
         "join",
         "expandValues",
         "jsonKeys",
+        "langProperties",
+        "entityMapLifetime",
     ] {
         match q.get(k) {
             None => {}
@@ -871,22 +883,19 @@ pub(crate) fn query_doc_params(
             .ok_or_else(|| bad("Query joinLevel must be a positive integer (5.2.23)".into()))?;
         vp.insert("joinLevel".into(), v.to_string());
     }
-    for k in ["entityMap", "splitEntities"] {
+    // TS 104 175 5.2.6.5.5 names the member createEntityMap; the CIM 009
+    // spelling entityMap stays accepted
+    for (k, param) in [
+        ("entityMap", "entityMap"),
+        ("createEntityMap", "entityMap"),
+        ("splitEntities", "splitEntities"),
+    ] {
         match q.get(k) {
             None => {}
             Some(Value::Bool(b)) => {
-                vp.insert(k.into(), b.to_string());
+                vp.insert(param.into(), b.to_string());
             }
             Some(_) => return Err(bad(format!("Query {k} must be a boolean (5.2.23)"))),
-        }
-    }
-    if let Some(l) = q.get("entityMapLifetime") {
-        // ISO 8601 duration; EntityMap lifetimes are the broker's call
-        // ("possibly overriding the requested duration") — 5.14.x surface.
-        if !l.is_string() {
-            return Err(bad(
-                "Query entityMapLifetime must be a string (5.2.23)".into()
-            ));
         }
     }
     match q.get("geoQ") {
@@ -1594,6 +1603,15 @@ mod tests {
             "splitEntities must not be dropped: {vp:?}"
         );
         assert_eq!(vp.get("entityMap").map(String::as_str), Some("true"));
+        // the TS 104 175 name of the same member, with its lifetime
+        let q = json!({"type": "Query", "createEntityMap": true, "entityMapLifetime": "PT1H"});
+        let mut vp = HashMap::new();
+        query_doc_params(q.as_object().expect("object"), false, &mut vp).expect("valid Query");
+        assert_eq!(vp.get("entityMap").map(String::as_str), Some("true"));
+        assert_eq!(
+            vp.get("entityMapLifetime").map(String::as_str),
+            Some("PT1H")
+        );
         // the false reading is carried through unchanged, never as "true"
         let q = json!({"type": "Query", "splitEntities": false});
         let mut vp = HashMap::new();

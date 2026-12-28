@@ -135,7 +135,8 @@ pub fn expansion_list(expand_values: Option<&str>, json_keys: Option<&str>) -> O
     (!kept.is_empty()).then(|| kept.join(","))
 }
 
-/// The three lists TS 104 175 7.2.3.2 gives a Query beside `q`, applied:
+/// The lists a Query carries beside `q`, applied. TS 104 175 7.2.3.2 defines
+/// the first two; `langProperties` comes from the ETSI suite (019_26).
 /// `expandValues` less `jsonKeys` coerces the values compared against
 /// ([`expansion_list`]), and `jsonKeys` and `langProperties` say what a
 /// trailing bracket addresses. An absent list restricts nothing.

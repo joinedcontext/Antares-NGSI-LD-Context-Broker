@@ -55,11 +55,11 @@ impl std::str::FromStr for TemporalRecord {
 /// No member relaxes authorization, tenant isolation or an input limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
-    /// `ANTARES_NON_OBJECT_BODY=bad-request-data`: a JSON body that is no
+    /// `ANTARES_NON_OBJECT_BODY=invalid-request`: a JSON body that is no
     /// object (`[]`, `[1,2,3]`) where an object is expected answers
-    /// BadRequestData (TS 104 175 8.2.3 second bullet, forge all-fixes,
-    /// Coraine) instead of InvalidRequest (ETSI 001_02_02).
-    pub non_object_bad_request_data: bool,
+    /// InvalidRequest, as before TS 104 175, instead of BadRequestData (TS
+    /// 104 175 8.2.3 second bullet, ETSI 001_02_02).
+    pub non_object_invalid_request: bool,
     /// `ANTARES_FED_WRITE_SOURCE_404=ignore`: on a distributed write, a
     /// source's 404 beside a success counts as "no data" (204, forge
     /// all-fixes, Coraine) instead of a part of the 207 (ETSI D002_02_*_inc).
@@ -88,10 +88,10 @@ impl Profile {
         implicit_tenants: Option<String>,
     ) -> Result<Self, String> {
         Ok(Self {
-            non_object_bad_request_data: profile_choice(
+            non_object_invalid_request: profile_choice(
                 "ANTARES_NON_OBJECT_BODY",
                 non_object_body,
-                ["invalid-request", "bad-request-data"],
+                ["bad-request-data", "invalid-request"],
             )?,
             fed_write_ignore_404: profile_choice(
                 "ANTARES_FED_WRITE_SOURCE_404",

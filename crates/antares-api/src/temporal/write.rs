@@ -690,11 +690,6 @@ pub async fn modify_temporal_instance(
 ) -> Response {
     let go = async {
         let tenant = tenant_from(&headers)?;
-        // Empty attr segment ⇒ the URI names no resource with a PATCH method
-        // (suite 016_02_06 asserts 405 here, vs 400 on the DELETE sibling).
-        if attr.is_empty() {
-            return Err(ApiError::Bare(StatusCode::METHOD_NOT_ALLOWED));
-        }
         antares_model::EntityId::new(&id)?;
         antares_model::check_attr_name(&attr)?;
         antares_model::EntityId::new(&instance_id)

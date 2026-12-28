@@ -115,10 +115,15 @@ impl FedReg {
     /// Entities — retrieveEntity implements only 5.7.1, so a query is never
     /// forwarded to a source that offers retrieveEntity alone (4.3.6.1:
     /// "Context Brokers shall respect this").
-    pub fn query_op(&self) -> Option<&'static str> {
-        ["queryEntity", "queryBatch"]
-            .into_iter()
-            .find(|op| self.supports(op))
+    ///
+    /// Of the two, the source is asked with the one the client used: Table
+    /// 9.2-1 of TS 104 175 has queryBatch for "batch entity queries only".
+    pub fn query_op(&self, batch: bool) -> Option<&'static str> {
+        let ops = match batch {
+            true => ["queryBatch", "queryEntity"],
+            false => ["queryEntity", "queryBatch"],
+        };
+        ops.into_iter().find(|op| self.supports(op))
     }
     /// 4.3.6.1: the registration's EntityInfo constraints gate which payload
     /// ITEMS a distributed write may carry — an item whose present id/type
@@ -1175,6 +1180,39 @@ pub(crate) async fn forward_in(
     (answer, answered_in)
 }
 
+/// GET `path` under the API root of one source: the registration it was asked
+/// through, then [`forward_in`]'s answer.
+async fn read_source(
+    st: &AppState,
+    reg: FedReg,
+    path: &str,
+    query: &[(String, String)],
+    headers: &HeaderMap,
+    tenant: &TenantId,
+    ctx_url: &str,
+) -> (
+    FedReg,
+    u16,
+    Value,
+    Vec<String>,
+    Option<std::sync::Arc<Context>>,
+) {
+    let url = format!("{}/ngsi-ld/v1/{path}", reg.endpoint);
+    let ((status, body, warnings), actx) = forward_in(
+        st,
+        reqwest::Method::GET,
+        url,
+        query,
+        headers,
+        tenant,
+        &reg,
+        ctx_url,
+        None,
+    )
+    .await;
+    (reg, status, body, warnings, actx)
+}
+
 /// [`forward_in`], and the `NGSILD-Results-Count` (6.3.13) the source
 /// answered, when it answered one over HTTP.
 #[allow(clippy::too_many_arguments)] // mirrors the wire: one param per forwarded request part
@@ -2157,23 +2195,8 @@ pub async fn fed_retrieve_temporal(
         // 4.5.5.3 recency arbitration
         let mut query = temporal_window(params);
         query.extend(scope_attrs(&reg, ctx));
-        let ((status, body, peer_warns), actx) = forward_in(
-            st,
-            reqwest::Method::GET,
-            format!(
-                "{}/ngsi-ld/v1/temporal/entities/{}",
-                reg.endpoint,
-                path_segment(id)
-            ),
-            &query,
-            headers,
-            tenant,
-            &reg,
-            ctx_url,
-            None,
-        )
-        .await;
-        (reg, status, body, peer_warns, actx)
+        let path = format!("temporal/entities/{}", path_segment(id));
+        read_source(st, reg, &path, &query, headers, tenant, ctx_url).await
     })
     .await;
     let mut out = Vec::new();
@@ -2433,9 +2456,7 @@ pub async fn fed_retrieve(
                     ),
                     registration: Some(reg.reg_id.clone()),
                     proxy: true,
-                    update: None,
-                    conflict: false,
-                    kind: None,
+                    ..Part::default()
                 });
             }
             continue;
@@ -2494,6 +2515,169 @@ fn query_spec(ctx: &Context, params: &HashMap<String, String>) -> crate::registr
             .flatten(),
         ..Default::default()
     }
+}
+
+/// A discovery operation of 10.6, as one Context Source is asked it.
+#[derive(Clone, Copy)]
+pub(crate) enum Discovery<'a> {
+    Types { details: bool },
+    Type(&'a str),
+    Attrs { details: bool },
+    Attr(&'a str),
+}
+
+impl Discovery<'_> {
+    /// The Table 9.2-1 operation name, the path under the API root and
+    /// whether details are asked for; `None` when the registration does not
+    /// offer the operation.
+    fn request(self, reg: &FedReg, ctx: &Context) -> Option<(String, bool)> {
+        let (op, path, details) = match self {
+            Self::Types { details: true } => ("retrieveEntityTypeDetails", "types".into(), true),
+            Self::Types { details: false } => ("retrieveEntityTypes", "types".into(), false),
+            Self::Type(iri) => (
+                "retrieveEntityTypeInfo",
+                format!("types/{}", path_segment(&Self::term(iri, reg, ctx))),
+                false,
+            ),
+            // The detailed list says which types carry each Attribute, so a
+            // registration scoped to some types is asked for that one.
+            Self::Attrs { details }
+                if (details || !reg.ent_types.is_empty())
+                    && reg.supports("retrieveAttrTypeDetails") =>
+            {
+                ("retrieveAttrTypeDetails", "attributes".into(), true)
+            }
+            Self::Attrs { details: true } => return None,
+            Self::Attrs { details: false } => ("retrieveAttrTypes", "attributes".into(), false),
+            Self::Attr(iri) => (
+                "retrieveAttrTypeInfo",
+                format!("attributes/{}", path_segment(&Self::term(iri, reg, ctx))),
+                false,
+            ),
+        };
+        reg.supports(op).then_some((path, details))
+    }
+
+    /// The registrations to look among: those of the type or the Attribute
+    /// asked about, every one for the lists.
+    fn spec(self) -> crate::registry::CsrSpec {
+        let mut spec = crate::registry::CsrSpec::default();
+        match self {
+            Self::Type(iri) => spec.types = Some(vec![iri.to_owned()]),
+            Self::Attr(iri) => spec.attrs = Some(vec![iri.to_owned()]),
+            Self::Types { .. } | Self::Attrs { .. } => {}
+        }
+        spec
+    }
+
+    /// The name as this request's @context has it, or the IRI for a source
+    /// that is asked in a @context of its own.
+    fn term(iri: &str, reg: &FedReg, ctx: &Context) -> String {
+        match has_reg_context(reg) {
+            true => iri.to_owned(),
+            false => ctx.compact_iri(iri),
+        }
+    }
+}
+
+/// One Context Source's answer to a [`Discovery`].
+pub(crate) struct Discovered {
+    pub reg: FedReg,
+    pub body: Value,
+    /// Every name of the answer that is a term, with the IRI it stands for.
+    ctx: std::sync::Arc<Context>,
+}
+
+impl Discovered {
+    /// An answer in the terms of the Core @context.
+    #[cfg(test)]
+    pub fn of(reg: FedReg, body: Value) -> Self {
+        let ctx = std::sync::Arc::new(crate::repr::policy_context().clone());
+        Self { reg, body, ctx }
+    }
+
+    pub fn name(&self, v: Option<&Value>) -> Option<String> {
+        v.and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(|n| self.ctx.expand_key(n))
+    }
+
+    pub fn names(&self, v: Option<&Value>) -> Vec<String> {
+        v.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|n| self.name(Some(n)))
+            .collect()
+    }
+
+    /// The objects of the answer whose `type` is one of `kinds`.
+    pub fn elements(&self, kinds: &[&str]) -> Vec<&Map<String, Value>> {
+        let all = match &self.body {
+            Value::Array(a) => a.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        all.iter()
+            .filter_map(Value::as_object)
+            .filter(|o| {
+                o.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| kinds.contains(&t))
+            })
+            .collect()
+    }
+}
+
+/// 10.6.2: "the request can be forwarded to all Context Sources which support
+/// the respective operation according to the Context Source Registration
+/// describing them". A request that already passed this broker is answered
+/// locally, with the loop warning the other reads give.
+pub(crate) async fn fed_discovery(
+    st: &AppState,
+    tenant: &TenantId,
+    headers: &HeaderMap,
+    ctx: &std::sync::Arc<Context>,
+    what: Discovery<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Discovered>, NgsiError> {
+    let regs: Vec<FedReg> = matching_regs(st, tenant, &what.spec(), ctx, headers)
+        .await?
+        .into_iter()
+        .filter(|r| what.request(r, ctx).is_some())
+        .collect();
+    let alias = alias_for(&st.host_alias, tenant);
+    if via_loop(headers, &alias) {
+        if !regs.is_empty() {
+            warnings.push(warning(
+                199,
+                &alias,
+                "a registration loop has been detected",
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    let ctx_url = &ctx_link_url(headers, &ctx.source);
+    let fetched = fan_out(regs, move |reg| async move {
+        let Some((path, details)) = what.request(&reg, ctx) else {
+            return (reg, 0, Value::Null, Vec::new(), None);
+        };
+        let query: &[(String, String)] = match details {
+            true => &[("details".into(), "true".into())],
+            false => &[],
+        };
+        read_source(st, reg, &path, query, headers, tenant, ctx_url).await
+    })
+    .await;
+    let mut out = Vec::new();
+    for (reg, status, body, peer_warns, actx) in fetched {
+        if usable_payload(st, tenant, status, &body, peer_warns, warnings) {
+            out.push(Discovered {
+                reg,
+                body,
+                ctx: actx.unwrap_or_else(|| ctx.clone()),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Will this query actually fan out to a Context Source?
@@ -2611,7 +2795,7 @@ pub async fn fed_query(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(bool, Value)>, NgsiError> {
     Ok(
-        fed_query_in(st, tenant, headers, ctx, params, warnings, false)
+        fed_query_in(st, tenant, headers, ctx, params, warnings, false, false)
             .await?
             .0,
     )
@@ -2629,10 +2813,11 @@ pub(crate) async fn fed_query_counted(
     params: &HashMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<(bool, Value)>, usize), NgsiError> {
-    fed_query_in(st, tenant, headers, ctx, params, warnings, true).await
+    fed_query_in(st, tenant, headers, ctx, params, warnings, true, false).await
 }
 
-async fn fed_query_in(
+#[allow(clippy::too_many_arguments)] // mirrors the wire: one param per forwarded request part
+pub(crate) async fn fed_query_in(
     st: &AppState,
     tenant: &TenantId,
     headers: &HeaderMap,
@@ -2640,6 +2825,7 @@ async fn fed_query_in(
     params: &HashMap<String, String>,
     warnings: &mut Vec<String>,
     counted: bool,
+    batch: bool,
 ) -> Result<(Vec<(bool, Value)>, usize), NgsiError> {
     let spec = query_spec(ctx, params);
     let ctx_url = ctx_link_url(headers, &ctx.source);
@@ -2647,11 +2833,11 @@ async fn fed_query_in(
     let regs: Vec<FedReg> = matching_regs(st, tenant, &spec, ctx, headers)
         .await?
         .into_iter()
-        .filter(|r| r.query_op().is_some())
+        .filter(|r| r.query_op(batch).is_some())
         .collect();
     let budget = &FedBudget::new(st.max_answer_bytes);
     let fetched = fan_out(regs, move |reg| async move {
-        let Some(op) = reg.query_op() else {
+        let Some(op) = reg.query_op(batch) else {
             return (reg, 0, Value::Null, Vec::new(), None, PagesRead::default());
         };
         // The forwarded selection is decided ONCE and then rendered either as
@@ -3012,7 +3198,7 @@ async fn narrow_map_ids(
     };
     let listed: Vec<String> = map.keys().cloned().collect();
     let mut kept = std::collections::HashSet::new();
-    if reg.query_op().is_some() {
+    if reg.query_op(false).is_some() {
         for ids in listed.chunks(CHUNK) {
             let mut query = vec![
                 ("id".to_owned(), ids.join(",")),
@@ -3225,6 +3411,8 @@ pub struct Part {
     /// The error type of a local part that failed with an error of its own
     /// ([`Part::local_error`]).
     pub kind: Option<&'static str>,
+    /// The Entities a part of a set operation (Purge) speaks for.
+    pub entities: Vec<String>,
 }
 
 /// 5.2.18 UpdateResult a source answered for a forwarded attribute write.
@@ -3327,7 +3515,7 @@ fn problem_response(p: &Part, tenant: &TenantId, name_registration: bool) -> Res
 }
 
 /// Combine local + forwarded parts of a write on Entity `id` (`None` for a
-/// set operation such as Purge) (6.3.17/6.4.3.1): all-success ⇒ `ok`, single failing part ⇒ its own
+/// set operation such as Purge, whose parts name their own) (6.3.17/6.4.3.1): all-success ⇒ `ok`, single failing part ⇒ its own
 /// error, mixed ⇒ 207 Multi-Status with a BatchOperationResult.
 pub fn combine(
     profile: crate::Profile,
@@ -3362,7 +3550,16 @@ pub fn combine(
     let errors: Vec<Value> = parts
         .iter()
         .filter(|p| !p.ok())
-        .map(|p| {
+        .flat_map(|p| {
+            // one element per Entity the part failed for
+            let ids: Vec<Option<&str>> = match (id, p.entities.as_slice()) {
+                (None, []) => vec![None],
+                (None, many) => many.iter().map(|e| Some(e.as_str())).collect(),
+                (one, _) => vec![one],
+            };
+            ids.into_iter().map(move |id| (p, id))
+        })
+        .map(|(p, id)| {
             let (etype, title) = p.problem(p.status);
             let mut e = json!({
                 "error": {
@@ -3383,10 +3580,19 @@ pub fn combine(
             e
         })
         .collect();
-    let success: Vec<&str> = id
-        .filter(|_| parts.iter().any(Part::ok))
-        .into_iter()
+    let failed: std::collections::BTreeSet<&str> = parts
+        .iter()
+        .filter(|p| !p.ok())
+        .flat_map(|p| p.entities.iter().map(String::as_str))
         .collect();
+    let mut success: Vec<&str> = parts
+        .iter()
+        .filter(|p| p.ok())
+        .flat_map(|p| id.into_iter().chain(p.entities.iter().map(String::as_str)))
+        .filter(|e| !failed.contains(e))
+        .collect();
+    success.sort_unstable();
+    success.dedup();
     let body = json!({"success": success, "errors": errors});
     let mut resp = (
         StatusCode::MULTI_STATUS,
@@ -3601,8 +3807,7 @@ pub async fn forward_part(
         registration: Some(reg.reg_id.clone()),
         proxy: reg.is_proxy(),
         update: (status == 207).then(|| remote_update(&answer)).flatten(),
-        conflict: false,
-        kind: None,
+        ..Part::default()
     }
 }
 
@@ -3723,9 +3928,8 @@ pub fn conflict_part(op: &str, reg: &FedReg) -> Part {
         detail: format!("exclusive registration does not accept {op}"),
         registration: Some(reg.reg_id.clone()),
         proxy: true,
-        update: None,
         conflict: true,
-        kind: None,
+        ..Part::default()
     }
 }
 
@@ -4506,11 +4710,13 @@ mod tests {
     fn query_op_requires_query_support() {
         let reg =
             |ops: &[&str]| fed_reg_of("urn:r", &json!({"endpoint": "http://x", "operations": ops}));
-        assert_eq!(reg(&["retrieveEntity"]).query_op(), None);
-        assert_eq!(reg(&["queryEntity"]).query_op(), Some("queryEntity"));
-        assert_eq!(reg(&["queryBatch"]).query_op(), Some("queryBatch"));
-        assert_eq!(reg(&["federationOps"]).query_op(), Some("queryEntity"));
-        assert_eq!(reg(&["retrieveOps"]).query_op(), Some("queryEntity"));
+        assert_eq!(reg(&["retrieveEntity"]).query_op(false), None);
+        assert_eq!(reg(&["queryEntity"]).query_op(false), Some("queryEntity"));
+        assert_eq!(reg(&["queryBatch"]).query_op(false), Some("queryBatch"));
+        assert_eq!(reg(&["federationOps"]).query_op(false), Some("queryEntity"));
+        assert_eq!(reg(&["retrieveOps"]).query_op(false), Some("queryEntity"));
+        assert_eq!(reg(&["federationOps"]).query_op(true), Some("queryBatch"));
+        assert_eq!(reg(&["retrieveOps"]).query_op(true), Some("queryEntity"));
     }
 
     async fn seed_reg(

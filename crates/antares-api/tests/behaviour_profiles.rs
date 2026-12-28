@@ -57,8 +57,8 @@ fn error_type(body: &Value) -> &str {
 }
 
 /// ANTARES_NON_OBJECT_BODY: `[]` is valid JSON (8.2.3 first bullet passes)
-/// but no Entity; the default answers InvalidRequest as ETSI 001_02_02
-/// asserts, `bad-request-data` answers the 8.2.3 second bullet.
+/// but no Entity; the default answers the 8.2.3 second bullet, as ETSI
+/// 001_02_02 asserts, `invalid-request` the answer before TS 104 175.
 #[tokio::test]
 async fn non_object_body_error_type_per_profile_value() {
     for (path, body) in [("/entities", "[]"), ("/csourceRegistrations", "[1,2,3]")] {
@@ -73,25 +73,25 @@ async fn non_object_body_error_type_per_profile_value() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {got}");
         assert_eq!(
             error_type(&got),
-            "https://uri.etsi.org/ngsi-ld/errors/InvalidRequest",
+            "https://uri.etsi.org/ngsi-ld/errors/BadRequestData",
             "{path}: {got}"
         );
 
         let profile = Profile {
-            non_object_bad_request_data: true,
+            non_object_invalid_request: true,
             ..Profile::default()
         };
         let (status, got) = send(&with(profile), "POST", path, None, Some(body.into())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {got}");
         assert_eq!(
             error_type(&got),
-            "https://uri.etsi.org/ngsi-ld/errors/BadRequestData",
+            "https://uri.etsi.org/ngsi-ld/errors/InvalidRequest",
             "{path}: {got}"
         );
     }
     // not JSON at all stays InvalidRequest under either value (8.2.3 first bullet)
     let profile = Profile {
-        non_object_bad_request_data: true,
+        non_object_invalid_request: true,
         ..Profile::default()
     };
     let (_, got) = send(&with(profile), "POST", "/entities", None, Some("{".into())).await;
@@ -256,13 +256,13 @@ fn profile_keys_parse_two_values_and_refuse_others() {
     let s = |v: &str| Some(v.to_owned());
     assert_eq!(Profile::from_vars(None, None, None), Ok(Profile::default()));
     assert_eq!(
-        Profile::from_vars(s("invalid-request"), s("report"), s("with-upsert")),
+        Profile::from_vars(s("bad-request-data"), s("report"), s("with-upsert")),
         Ok(Profile::default())
     );
     assert_eq!(
-        Profile::from_vars(s("bad-request-data"), s("ignore"), s("listed")),
+        Profile::from_vars(s("invalid-request"), s("ignore"), s("listed")),
         Ok(Profile {
-            non_object_bad_request_data: true,
+            non_object_invalid_request: true,
             fed_write_ignore_404: true,
             implicit_tenants_listed_only: true,
         })

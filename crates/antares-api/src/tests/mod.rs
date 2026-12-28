@@ -1593,7 +1593,7 @@ async fn preadoptions_attr_get_value_options_head() {
         "Allow: {allow}"
     );
 
-    // #58: HEAD serves like GET, no body needed
+    // #58: HEAD serves like GET, 204 and no body
     let resp = app
         .clone()
         .oneshot(
@@ -1605,7 +1605,7 @@ async fn preadoptions_attr_get_value_options_head() {
         )
         .await
         .expect("resp");
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
 
 /// `information[].entities ×

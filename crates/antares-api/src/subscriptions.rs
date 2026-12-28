@@ -65,6 +65,9 @@ fn norm_entity_selectors(v: &Value, ctx: &Context) -> Result<Value, NgsiError> {
                     // Entities" — is not a term either: expanded,
                     // it becomes an IRI no entity carries and the
                     // subscription notifies nothing.
+                    if t != "*" {
+                        antares_ql::check_type_selection(t)?;
+                    }
                     if crate::entities::is_type_selection(t) {
                         ne.insert("type".into(), ev.clone());
                     } else {
@@ -747,7 +750,7 @@ pub fn present_subscription(doc: &Value, ctx: &Context, sys_attrs: bool, csource
     }
     // default notificationTrigger surfaced on output (5.2.12; 028_06) —
     // entity subscriptions only, csource subs have no such default (5.11)
-    if !csource && !out.contains_key("notificationTrigger") && !out.contains_key("timeInterval") {
+    if !csource && !out.contains_key("notificationTrigger") {
         out.insert(
             "notificationTrigger".into(),
             serde_json::json!(["attributeCreated", "attributeUpdated"]),
@@ -1087,6 +1090,15 @@ pub async fn create(
             "subscription id {id} is reserved by the broker"
         ))
         .into());
+    }
+    // TS 104 175 9.7: a copy of this broker's own Subscription, come back
+    // round a loop of registrations. Kept, it would notify every change a
+    // second time.
+    if crate::federation::via_loop(
+        headers,
+        &crate::federation::alias_for(&st.host_alias, &tenant),
+    ) {
+        return Ok(crate::federation::loop_508(&tenant));
     }
     let ts = now_iso();
     norm.insert("createdAt".into(), Value::String(ts.clone()));
@@ -2637,11 +2649,10 @@ mod tests {
         );
         let mut periodic = base.clone();
         periodic["timeInterval"] = json!(30);
-        assert!(
-            present_subscription(&periodic, &ctx, false, false)
-                .get("notificationTrigger")
-                .is_none(),
-            "a periodic subscription has no attribute triggers"
+        assert_eq!(
+            present_subscription(&periodic, &ctx, false, false)["notificationTrigger"],
+            json!(["attributeCreated", "attributeUpdated"]),
+            "the default is stated on a periodic subscription too"
         );
     }
 }
