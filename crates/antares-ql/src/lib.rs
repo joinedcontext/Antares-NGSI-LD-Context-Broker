@@ -71,10 +71,17 @@ pub fn type_selection_matches(sel: &str, types: &[&str], ctx: &antares_jsonld::C
 
 /// The 4.17 grammar of a type selection: `EntityTypes = OrEntityType
 /// *(orOp OrEntityType)`, `OrEntityType = "(" EntityType *(";" EntityType)
-/// ")" / EntityType`, an EntityType never empty.
+/// ")" / EntityType`, an EntityType never empty. One pair of parentheses
+/// around a whole disjunction, `(A|B)`, is read as grouping: the production
+/// has no such form, the ETSI suite's 046_16 subscribes with it.
 pub fn check_type_selection(sel: &str) -> Result<(), NgsiError> {
     let bad = || NgsiError::BadRequestData(format!("type {sel:?} violates the 4.17 grammar"));
-    for alt in sel.split([',', '|']).map(str::trim) {
+    let grouped = sel
+        .trim()
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .filter(|list| list.contains([',', '|']) && !list.contains(['(', ')']));
+    for alt in grouped.unwrap_or(sel).split([',', '|']).map(str::trim) {
         let inner = match alt.strip_prefix('(') {
             Some(rest) => rest.strip_suffix(')').ok_or_else(bad)?,
             None if alt.contains(';') => return Err(bad()),
@@ -157,6 +164,21 @@ pub struct QPath {
     /// The optional trailing `[…]`: a compound-value member path, or a
     /// language filter (`[en]`, `[*]`).
     pub bracket: Option<Vec<String>>,
+    /// What the bracket may address, narrowed by `jsonKeys` and
+    /// `langProperties` ([`eval::apply_value_lists`]).
+    pub bracket_reads: BracketReads,
+}
+
+/// What the trailing `[…]` of a path may address in the Attribute it ends on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub enum BracketReads {
+    /// Whatever the Attribute holds: a language or a compound-value member.
+    #[default]
+    Any,
+    /// Not a JsonProperty: `jsonKeys` was given and does not name it.
+    NotJson,
+    /// `langProperties` names it: a language tag and nothing else.
+    Language,
 }
 
 /// One `attr{…}` linked-entity hop with its optional EntityType hints.
@@ -175,6 +197,7 @@ impl QPath {
             links: Vec::new(),
             path,
             bracket: None,
+            bracket_reads: BracketReads::Any,
         }
     }
 
@@ -572,6 +595,7 @@ impl<'a> Parser<'a> {
             links,
             path,
             bracket,
+            bracket_reads: BracketReads::Any,
         })
     }
 
@@ -1428,6 +1452,7 @@ mod complexity_tests {
         assert!(type_selection_matches("Bus|Car", &car_only, &ctx));
         assert!(type_selection_matches("(Car;Bus)", &both, &ctx));
         assert!(!type_selection_matches("(Car;Bus)", &car_only, &ctx));
+        assert!(type_selection_matches("(Bus|Car)", &car_only, &ctx));
         assert!(!type_selection_matches("Bus", &[], &ctx));
     }
 
@@ -1443,11 +1468,13 @@ mod complexity_tests {
             "(Home;Vehicle)|Motorhome",
             "https://e.org/T",
             "(A)",
+            "(A|B)",
         ] {
             assert!(check_type_selection(ok).is_ok(), "{ok}");
         }
         for bad in [
-            "(A;)", "A;", ";A", "()", "A,", ",A", "A;;B", "(A;B", "A)", "((A))", "",
+            "(A;)", "A;", ";A", "()", "A,", ",A", "A;;B", "(A;B", "A)", "((A))", "", "(A|B;C)",
+            "(A|)", "((A|B))",
         ] {
             assert!(check_type_selection(bad).is_err(), "{bad}");
         }

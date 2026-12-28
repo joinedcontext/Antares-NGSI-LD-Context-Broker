@@ -252,6 +252,11 @@ fn path_expr(path: &[String], expand: &dyn Fn(&str) -> String) -> Option<String>
 }
 
 fn cmp_filter(op: CmpOp, want: &QValue) -> Option<String> {
+    // `eval::compare` reads a DateTime as an instant, whatever its fraction
+    // of seconds; a jsonpath string compare reads its spelling
+    if !matches!(op, CmpOp::Pattern | CmpOp::NotPattern) && names_an_instant(want) {
+        return None;
+    }
     // 4.9 ValueList / Range (CompEqualityValue). Only `==` compiles:
     // - Eq+List p.90 is "identical to ANY of the list values" — an OR of
     //   equality filters, existential like jsonpath's lax arrays. Exact.
@@ -321,6 +326,16 @@ fn cmp_filter(op: CmpOp, want: &QValue) -> Option<String> {
         },
         CmpOp::NotPattern => return None,
     })
+}
+
+/// Whether `want` holds a DateTime or a Time, which `eval::eval_q` compares
+/// by instant and no text comparison can stand in for.
+pub fn names_an_instant(want: &QValue) -> bool {
+    match want {
+        QValue::Str(s) => crate::eval::temporal_key(s).is_some(),
+        QValue::List(vals) => vals.iter().any(names_an_instant),
+        _ => false,
+    }
 }
 
 fn literal(v: &QValue) -> Option<String> {

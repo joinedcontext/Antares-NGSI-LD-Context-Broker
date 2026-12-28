@@ -113,15 +113,27 @@ impl NotificationSink for HttpSink {
     }
 }
 
-/// 6.3.8: the headers one notification POST carries. `application/ld+json`
-/// holds its `@context` in the payload body and takes no Link header; the
-/// other two MIME types carry it in the header. Every `receiverInfo` pair
+/// TS 104 176 6.5.2: `Prefer: body=json` among the receiverInfo keeps the
+/// @context out of a GeoJSON body, and so moves it to the Link header. A
+/// header name reads in any case (RFC 9110 5.1).
+fn prefers_json_body(receiver_info: &[(String, String)]) -> bool {
+    receiver_info
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("Prefer") && v == "body=json")
+}
+
+/// 6.3.8: the headers one notification POST carries. `application/json`
+/// carries its `@context` in a Link header. `application/ld+json` holds it in
+/// the payload body and a GeoJSON FeatureCollection in its own `@context`
+/// member (ETSI 046_44), so neither takes the header. Every `receiverInfo` pair
 /// (and the tenant/snapshot markers the caller appended to it) becomes one
 /// custom header.
 fn headers(out: &Outbound) -> Vec<(String, String)> {
     let mut h = Vec::with_capacity(out.receiver_info.len() + 2);
     h.push(("Content-Type".to_owned(), out.accept.clone()));
-    if out.accept != "application/ld+json" {
+    if out.accept == "application/json"
+        || (out.accept == "application/geo+json" && prefers_json_body(&out.receiver_info))
+    {
         h.push(("Link".to_owned(), out.link.clone()));
     }
     // The client APPENDS every header it is handed, so a receiverInfo pair
@@ -195,8 +207,8 @@ mod tests {
         )
     }
 
-    /// 6.3.8: json and geo+json carry the @context in a Link header,
-    /// ld+json carries it in the body and takes none.
+    /// 6.3.8: json carries the @context in a Link header, ld+json and
+    /// geo+json carry it in the body and take none.
     #[test]
     fn link_header_follows_the_target_mime_type() {
         let names = |o: &Outbound| {
@@ -209,9 +221,14 @@ mod tests {
             names(&out("application/json", &[])),
             ["Content-Type", "Link"]
         );
+        assert_eq!(names(&out("application/geo+json", &[])), ["Content-Type"]);
         assert_eq!(
-            names(&out("application/geo+json", &[])),
-            ["Content-Type", "Link"]
+            names(&out("application/geo+json", &[("prefer", "body=ld+json")])),
+            ["Content-Type", "prefer"]
+        );
+        assert_eq!(
+            names(&out("application/geo+json", &[("prefer", "body=json")])),
+            ["Content-Type", "Link", "prefer"]
         );
         assert_eq!(names(&out("application/ld+json", &[])), ["Content-Type"]);
     }
@@ -239,26 +256,24 @@ mod tests {
     /// leaves the receiver two @context references to choose between.
     #[test]
     fn receiver_info_cannot_double_the_headers_the_binding_owns() {
-        for accept in ["application/json", "application/geo+json"] {
-            let h = headers(&out(
-                accept,
-                &[
-                    ("content-type", "text/plain"),
-                    ("LINK", "<https://evil>"),
-                    ("X-Kept", "yes"),
-                ],
-            ));
-            let named = |n: &str| {
-                h.iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case(n))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(named("Content-Type").len(), 1, "{accept}");
-            assert_eq!(named("Content-Type")[0].1, accept);
-            assert_eq!(named("Link").len(), 1, "{accept}");
-            assert!(named("Link")[0].1.contains("json-ld#context"), "{accept}");
-            assert_eq!(named("X-Kept").len(), 1, "an ordinary pair still travels");
-        }
+        let h = headers(&out(
+            "application/json",
+            &[
+                ("content-type", "text/plain"),
+                ("LINK", "<https://evil>"),
+                ("X-Kept", "yes"),
+            ],
+        ));
+        let named = |n: &str| {
+            h.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named("Content-Type").len(), 1);
+        assert_eq!(named("Content-Type")[0].1, "application/json");
+        assert_eq!(named("Link").len(), 1);
+        assert!(named("Link")[0].1.contains("json-ld#context"));
+        assert_eq!(named("X-Kept").len(), 1, "an ordinary pair still travels");
         // ld+json sets no Link of its own, so a pair keyed Link is ordinary
         let h = headers(&out("application/ld+json", &[("Link", "<https://x>")]));
         assert_eq!(

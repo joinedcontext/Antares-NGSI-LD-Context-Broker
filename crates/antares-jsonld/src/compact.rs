@@ -128,12 +128,15 @@ pub fn compact_instance(inst: &Value, ctx: &Context) -> Value {
         } else if k == "objectList" || k == "previousObjectList" {
             // 4.5.22.2: the normalized objectList is an ordered array of
             // JSON objects each "containing a single Attribute with a key
-            // called "object"" — the internal form stores bare URIs.
+            // called "object"" — the internal form stores bare URIs. The
+            // NGSI-LD Null of a deleted list names no Entity and stays bare.
             let wrapped = match v {
                 Value::Array(a) => Value::Array(
                     a.iter()
                         .map(|it| match it {
-                            Value::String(uri) => serde_json::json!({ "object": uri }),
+                            Value::String(uri) if uri != "urn:ngsi-ld:null" => {
+                                serde_json::json!({ "object": uri })
+                            }
                             other => other.clone(),
                         })
                         .collect(),
