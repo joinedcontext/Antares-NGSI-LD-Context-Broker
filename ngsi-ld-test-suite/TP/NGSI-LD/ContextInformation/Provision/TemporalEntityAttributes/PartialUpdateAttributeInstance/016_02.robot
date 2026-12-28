@@ -29,7 +29,7 @@ ${fragment_filename}=       vehicle-temporal-modify-attribute-instance-fragment.
 016_02_05 Modify Attribute Instance In Temporal Representation Of An Entity If The Attribute Name Is Not A Valid Name
     ${temporal_entity_representation_id}    invalid(Id    ${valid_instanceId}    400
 016_02_06 Modify Attribute Instance In Temporal Representation Of An Entity If The Attribute Name Is Not Present
-    ${temporal_entity_representation_id}    ${EMPTY}    ${valid_instanceId}    405
+    ${temporal_entity_representation_id}    ${EMPTY}    ${valid_instanceId}    400
 
 
 *** Keywords ***

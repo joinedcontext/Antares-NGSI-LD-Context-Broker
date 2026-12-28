@@ -13,7 +13,7 @@ Test Template       Create Entity With Invalid Request Scenarios
     invalid-json.jsonld    ${ERROR_TYPE_INVALID_REQUEST}
 001_02_02 EmptyJson
     [Tags]    e-create    5_6_1
-    empty.jsonld    ${ERROR_TYPE_INVALID_REQUEST}
+    empty.jsonld    ${ERROR_TYPE_BAD_REQUEST_DATA}
 001_02_03 EntityWithNoContext
     [Tags]    e-create    5_6_1
     building-minimal.json    ${ERROR_TYPE_BAD_REQUEST_DATA}

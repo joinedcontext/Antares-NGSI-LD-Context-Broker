@@ -34,7 +34,8 @@ D004_01_inc Query The Context Broker With Type
     ...    ${CONTENT_TYPE_LD_JSON}
 
     Wait for redirected request
-    Check Response Status Code    207    ${response.status_code}
+    # TS 104 175 10.2.3.4: the matching registration is enough, the Entity need not be held here
+    Check Response Status Code    204    ${response.status_code}
     ${stub_count}=    Get Stub Count    PATCH    /ngsi-ld/v1/entities/${entity_id}/attrs/
     Should Be True    ${stub_count} > 0
     # ETSI tool bug fixed: the original final assertion evaluated an undefined ${payload}

@@ -53,11 +53,11 @@ ${sub_id}=      urn:ngsi-ld:Subscription:distsub5814via
     Should Be True    ${up_pos} < ${own_pos}    the inbound hop must precede this broker in the chain: ${via}
     Reply By    201
 
-5814_02_02 A Looped Subscription Copy Is Not Reforwarded
+5814_02_02 A Looped Subscription Copy Is Refused
     [Documentation]    6.3.18: the Via header exists "to avoid infinite
     ...    loops". A Subscription created with a Via chain naming THIS broker
-    ...    is a copy come full circle: it is created (201) and serves
-    ...    locally, but no internal Context Source Registration Subscription
+    ...    is a copy come full circle: it is refused with 508 (TS 104 175
+    ...    9.7: "a suitable error shall be returned"), no internal Context Source Registration Subscription
     ...    is created and no copy reaches the registered Context Source. A
     ...    control Subscription without a chain still forwards, so a silent
     ...    harness cannot pass this case.
@@ -68,7 +68,7 @@ ${sub_id}=      urn:ngsi-ld:Subscription:distsub5814via
     ${sub}=    Set Variable
     ...    {"id": "${sub_id}", "type": "Subscription", "entities": [{"type": "Vehicle"}], "notification": {"endpoint": {"uri": "http://original.subscriber.example:9998/notify"}}}
     ${response}=    POST    url=${url}/subscriptions    data=${sub}    headers=${headers}    expected_status=any
-    Check Response Status Code    201    ${response.status_code}
+    Check Response Status Code    508    ${response.status_code}
 
     # no internal CSR subscription, and nothing reaches the Context Source
     ${response}=    GET    url=${url}/csourceSubscriptions    expected_status=any

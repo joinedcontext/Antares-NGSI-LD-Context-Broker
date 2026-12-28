@@ -47,7 +47,8 @@ D005_01_inc Partial Partial Attribute Update
 
     ${request_payload}=    Get Request Body
     ${payload}=    Evaluate    json.loads('''${request_payload}''')    json
-    Should Contain    ${payload}    speed
+    # the fragment names its target again; what travels is the Attribute itself
+    Should Be Equal As Integers    ${payload}[value]    99
 
     ${response}=    Retrieve Entity    ${entity_id}    context=${ngsild_test_suite_context}    local=true
     Should Contain    ${response.json()}    isParked2

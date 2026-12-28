@@ -61,6 +61,8 @@ Query Ordered Raw
     ${context_link}=    Build Context Link    ${ngsild_test_suite_context}
     &{headers}=    Create Dictionary    Link=${context_link}
     &{params}=    Create Dictionary    type=Building    idPattern=${id_pattern}    orderBy=${order_by}
+    # TS 104 175 7.6.2.1: ordering is never applied to a distributed operation
+    IF    'dist-' in '${order_by}'    Set To Dictionary    ${params}    local=true
     IF    '${extra}' != ''
         ${kv}=    Evaluate    '''${extra}'''.split('=', 1)
         Set To Dictionary    ${params}    ${kv[0]}=${kv[1]}

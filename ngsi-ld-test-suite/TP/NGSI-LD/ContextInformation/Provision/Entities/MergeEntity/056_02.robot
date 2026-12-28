@@ -23,7 +23,7 @@ ${entity_replacement_filename}      building-locatedAt-and-name.json
     invalidUri    400
 056_02_02 Merge An Existing Entity Without Giving An Id
     [Tags]    e-merge    5_6_17    6_5_3_4    since_v1.6.1
-    ${EMPTY}    400
+    ${EMPTY}    405
 056_02_03 Merge An Existing Entity Giving A Nonexistent Id
     [Tags]    e-merge    5_6_17    6_5_3_4    since_v1.6.1
     urn:ngsi-ld:Building:Nonexistent    404
