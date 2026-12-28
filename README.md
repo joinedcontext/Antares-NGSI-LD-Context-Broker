@@ -27,7 +27,8 @@ broker running in your browser, yes in the browser 😅
   would not.
 - **Conformant.** 1833/1833 ETSI CIM 009 V1.9.1 test cases green in every
   native store mode, and 1821/1821 in the browser build, where the MQTT
-  cases have no socket to run against
+  cases have no socket to run against. ETSI's own suite, fetched from its
+  `develop` for every run, passes too: 1846/1846 and 1834/1834
   ([per-store report with Robot drill-down](https://antaresbroker.joinedcontext.com/reports/latest/)).
   The ledger covers the whole spec text, one file per clause, in `docs/spec/`.
 - **Runs anywhere.** Zero infrastructure by default, PostgreSQL for

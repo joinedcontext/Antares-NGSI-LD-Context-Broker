@@ -195,8 +195,9 @@ clone is data until the runner starts it; fetching executes nothing.
 
 ### The baseline
 
-The official copy passes completely on Antares at develop `373b4bc3`
-(2026-12-26), but `develop` moves, so its gate is relative. `conformance/etsi-baseline/<cell>.txt`
+The official copy passes completely on Antares at develop `5d008b85`
+(2026-12-28): 1846/1846 in a native cell, 1834/1834 in `wasm-file`. But
+`develop` moves, so its gate is relative. `conformance/etsi-baseline/<cell>.txt`
 names the upstream commit it was made at and every TP that failed there,
 one per line with a reason:
 
