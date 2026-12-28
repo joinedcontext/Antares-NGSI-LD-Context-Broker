@@ -396,9 +396,9 @@ the same header fields in response to a HEAD request as it would have sent
 if the request method had been GET", so 204 also changes what a cache or a
 client probing a resource reads from the status line.
 
-Antares answers 200 (a decision), the status the tables and
-RFC 9110 give, and takes the HEAD request's @context from its Link header as
-6.2.4 requires (`contexts_5_13.rs::ts104176_6_2_4_head_takes_context_from_link`).
+Antares answers 204, the status clause 5 states and the suite asserts since
+develop `373b4bc3`, and takes the HEAD request's @context from its Link header
+as 6.2.4 requires (`contexts_5_13.rs::ts104176_6_2_4_head_takes_context_from_link`).
 
 Suggest dropping the 204 sentence from clause 5, or, if 204 is meant, adding
 a HEAD row with 204 to each GET/HEAD table of clause 7.
@@ -450,15 +450,14 @@ Location of the created snapshot. TS 104 176 13.2.3.1 and 13.4.3.1 answer
 "202 Accepted" with "the relative path of the snapshot being created". The
 snapshot fills after the answer in both texts (5.16.1.4: the status moves
 to `ready` when every query has run), so 202 fits the operation, but a
-client written against CIM 009 reads 202 as a different outcome, and the
-Snapshot TPs assert 201.
+client written against CIM 009 reads 202 as a different outcome. The Snapshot
+TPs assert 202 since develop `373b4bc3`.
 
 A broker could serve both through `Prefer: ngsi-ld=<version>` (4.3.6.8,
 TS 104 175 9.5.3), except that TS 104 175 states no `major.minor` of its
 own, so no client can prefer it.
 
-Antares answers 201, the CIM 009 status it states conformance to, and
-records the conflict here. Suggest giving the TS 104 175 family a
+Antares answers 202, the newer text's status. Suggest giving the TS 104 175 family a
 version a `Prefer` header can name, or keeping 201 for a snapshot created
 synchronously and 202 only where the creation itself is deferred.
 
@@ -603,8 +602,8 @@ open question 9).
 
 TS 104 176 clause 6.3.2: "Method Not Allowed" (405) "shall be raised when a client invokes a recognized but unsupported
 HTTP verb over a resource". With an empty entity id the request reaches the collection `/entities`, which offers GET,
-POST and DELETE (Purge Entities) and no PUT or PATCH. Forge develop `cc8711ce` expects 400; the `integration/all-fixes`
-branch already expects 405 (`b8914530`). Antares answers 400 until forge develop moves.
+POST and DELETE (Purge Entities) and no PUT or PATCH. Forge develop `cc8711ce` expected 400. Resolved: develop
+`373b4bc3` expects 405, and Antares answers it.
 
 ## 26. [suite] 003_06_01 and 003_08_01 expect 207 for a batch whose Content-Type and @context disagree
 
@@ -626,6 +625,7 @@ initial notification first. Antares skips it while nothing matches until forge d
 - 020_13, 021_15, 021_16 `Check Temporal Pagination Link` matches `>;rel="..."` with no whitespace; RFC 8288 clause 3
   writes `link-value = "<" URI-Reference ">" *( OWS ";" OWS link-param )` (TS 104 176 6.4.7.3 mandates RFC 8288 section 3).
 - 019_26_01..06 send `langProperties`, a Coraine extension; TS 104 175 7.2.3.2 defines q, expandValues and jsonKeys only.
+  Develop `373b4bc3` carries these TPs, so Antares reads the parameter (entry 29).
 - 019_02_08_05 and 019_27_05 expect `jsonProperty[id]` to miss without `jsonKeys`; TS 104 175 5.2.6.4.10 calls a
   JsonProperty's `json` "Raw unexpandable JSON which shall not be interpreted as JSON-LD using the supplied @context".
 - D011_01_exc, D011_01_03_inc, D011_02_exc_01 stub the forwarded query only as `pick=...`; TS 104 176 7.2.3.1 still
@@ -633,3 +633,18 @@ initial notification first. Antares skips it while nothing matches until forge d
 - 020_13_05, 020_14_01/02, 021_15_05 expect 200 for lastN=20 over 20 instances; TS 104 176 6.4.7.3 pages at "the value
   assigned to lastN or the maximum limit configured, whichever is smaller", so the TP needs a configured limit of at
   least 20 (Antares' ETSI stack sets 9 for the vendored pagination TPs).
+
+## 29. [suite] develop 373b4bc3 asserts behaviour TS 104 175 and TS 104 176 do not state
+
+Antares passes these TPs. The texts (V1.1.1, 2026-09) neither require nor forbid what they ask for, so each needs a
+sentence in the spec or a change in the TP.
+
+- 019_26_01..06 send the query parameter `langProperties`. Neither document names it.
+- 046_16 selects Entity Types with `(A|B)`. The EntityTypes grammar of TS 104 175 7.2.2 has no parentheses round a whole
+  disjunction.
+- D005_02_inc sends a partial Attribute update whose fragment is wrapped in the name of the Attribute it targets. The
+  operation defines the fragment as the Attribute's own members.
+- The distance ordering TPs expect 400 for `orderBy` on a distance without `local=true`. TS 104 175 7.6.2.1 says only
+  that ordering is never applied to a distributed operation.
+- An NGSI-LD Null inside an `objectList` is expected bare, `"urn:ngsi-ld:null"`, where the other members are
+  `{"object": ...}`. The text gives no form for it.
