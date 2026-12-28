@@ -469,12 +469,53 @@ async fn an_empty_segment_405_carries_allow() {
     for method in ["GET", "PATCH", "DELETE"] {
         let req = Request::builder()
             .method(method)
-            .uri("/ngsi-ld/v1/entities/urn:ngsi-ld:T:1/attrs//speed")
+            .uri("/ngsi-ld/v1/types//T")
             .body(Body::empty())
             .expect("req");
         let resp = send(&st, req).await;
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
         assert!(resp.headers().contains_key("allow"), "{method}");
+    }
+}
+
+/// TS 104 175 11.2.5.4: a missing Attribute name is BadRequestData, as an
+/// invalid one is.
+#[tokio::test]
+async fn a_missing_attribute_name_is_bad_request_data() {
+    let st = state();
+    let req = Request::builder()
+        .method("PATCH")
+        .uri("/ngsi-ld/v1/temporal/entities/urn:ngsi-ld:T:1/attrs//urn:ngsi-ld:i:1")
+        .header("Content-Type", "application/json")
+        .header("Content-Length", 2)
+        .body(Body::from("{}"))
+        .expect("req");
+    let resp = send(&st, req).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// TS 104 176 clause 5: HEAD answers as GET without the body, 204 on success, and
+/// keeps the error status of a GET that fails.
+#[tokio::test]
+async fn head_success_is_204_without_content_length() {
+    let st = state();
+    for (path, status) in [
+        ("/ngsi-ld/v1/types", StatusCode::NO_CONTENT),
+        (
+            "/ngsi-ld/v1/entities/urn:ngsi-ld:T:none",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let req = Request::builder()
+            .method("HEAD")
+            .uri(path)
+            .body(Body::empty())
+            .expect("req");
+        let resp = send(&st, req).await;
+        assert_eq!(resp.status(), status, "{path}");
+        if status == StatusCode::NO_CONTENT {
+            assert!(!resp.headers().contains_key("content-length"), "{path}");
+        }
     }
 }
 

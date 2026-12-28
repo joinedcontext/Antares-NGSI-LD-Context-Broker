@@ -305,7 +305,7 @@ async fn clause_4_23_3_dist_ordering_reads_order_from_on_a_get() {
 
     let (status, body) = get(
         &st,
-        "/ngsi-ld/v1/entities?type=Vehicle&orderBy=location;dist-asc&orderFrom=%5B8,40%5D",
+        "/ngsi-ld/v1/entities?local=true&type=Vehicle&orderBy=location;dist-asc&orderFrom=%5B8,40%5D",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -320,7 +320,7 @@ async fn clause_4_23_3_dist_ordering_reads_order_from_on_a_get() {
 
     let (status, body) = get(
         &st,
-        "/ngsi-ld/v1/entities?type=Vehicle&orderBy=location;dist-desc&orderFrom=%5B8,40%5D",
+        "/ngsi-ld/v1/entities?local=true&type=Vehicle&orderBy=location;dist-desc&orderFrom=%5B8,40%5D",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -343,7 +343,7 @@ async fn clause_4_23_3_dist_ordering_without_order_from_is_refused() {
     seed_at(&st, "solo", 8.0, 40.0).await;
     let (status, body) = get(
         &st,
-        "/ngsi-ld/v1/entities?type=Vehicle&orderBy=location;dist-asc",
+        "/ngsi-ld/v1/entities?local=true&type=Vehicle&orderBy=location;dist-asc",
     )
     .await;
     assert_eq!(
@@ -368,7 +368,7 @@ async fn clause_4_23_3_order_geometry_selects_the_reference_geometry() {
     let (status, body) = get(
         &st,
         concat!(
-            "/ngsi-ld/v1/entities?type=Vehicle&orderBy=location;dist-asc",
+            "/ngsi-ld/v1/entities?local=true&type=Vehicle&orderBy=location;dist-asc",
             "&orderFrom=%5B%5B8,40%5D,%5B9,42%5D,%5B9,45%5D,%5B8,40%5D%5D",
             "&orderGeometry=LineString"
         ),

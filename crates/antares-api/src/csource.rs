@@ -590,7 +590,9 @@ fn validate_auxiliary_ops(doc: &Map<String, Value>) -> Result<(), NgsiError> {
 /// contains any of the Attributes defined in the registration, an error of
 /// type Conflict shall be raised." Redirect: "If an existing Entity already
 /// matches the Context Source Registration, an error of type Conflict shall
-/// be raised."
+/// be raised." A registration that names Attributes is matched by an Entity
+/// holding one of them, so an Entity split over two brokers can have the rest
+/// of its Attributes registered (ETSI IOP_002_04_02, IOP_004_02_01).
 ///
 /// Read shape, not read volume: this runs under the process-wide
 /// registration write lock, so a fold of the tenant here stalls every other
@@ -677,8 +679,9 @@ async fn check_entity_conflict(
                     // exclusive names concrete Attributes (4.3.6.3) — only
                     // an entity already carrying one of them conflicts
                     "exclusive" => attrs.iter().any(|a| existing.get(a).is_some()),
-                    // redirect: any matching entity conflicts
-                    _ => true,
+                    // redirect: any matching entity, on every Attribute
+                    // when the registration names none
+                    _ => attrs.is_empty() || attrs.iter().any(|a| existing.get(a).is_some()),
                 };
                 if conflict {
                     return Some(NgsiError::Conflict(format!(
@@ -1269,7 +1272,13 @@ pub async fn query_registrations(
                 }
             }
             if let Some(g) = &geo {
-                match doc.get("location") {
+                // 12.3.3.4: "matched against the GeoProperty identified in
+                // the geoquery", `location` when it names none
+                let member = match g.geoproperty.as_str() {
+                    "" => "location".to_owned(),
+                    named => ctx.compact_iri(&ctx.expand_key(named)),
+                };
+                match doc.get(&member) {
                     Some(geom) if g.matches_geometry(geom) => {}
                     _ => return false,
                 }

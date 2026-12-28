@@ -204,7 +204,13 @@ pub(super) async fn deliver_csource(
     reason: &str,
 ) {
     let kind = crate::registry::csr_kind(sub_str(sub, "id").unwrap_or_default());
-    for chunk in chunk_by_bytes(data, *crate::bounds::MAX_BODY_BYTES) {
+    // 12.4.7: a periodic Notification goes out with no matching
+    // registration too, so an empty set is still one message
+    let mut chunks = chunk_by_bytes(data, *crate::bounds::MAX_BODY_BYTES);
+    if chunks.is_empty() {
+        chunks.push(Vec::new());
+    }
+    for chunk in chunks {
         deliver_as(
             st,
             tenant,
@@ -251,8 +257,10 @@ pub(crate) async fn csource_initial(st: &AppState, tenant: &TenantId, sub_id: &s
         p
     })
     .collect();
-    if data.is_empty() {
-        return; // nothing currently matching ⇒ no initial notification
+    // Nothing matching means no initial notification, except for a periodic
+    // Subscription, notified "regardless of any changes" (12.4.7).
+    if data.is_empty() && sub.get("timeInterval").is_none() {
+        return;
     }
     deliver_csource(st, tenant, &sub, data, &ctx, "newlyMatching").await;
 }

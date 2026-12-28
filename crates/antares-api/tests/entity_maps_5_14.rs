@@ -234,18 +234,10 @@ async fn clause_5_14_2_update() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
     let (_, _, body) = get(&st, &loc).await;
-    // Table 6.4.3.2-1: "the actual expiresAt time of the EntityMap shall be
-    // set by the Context Broker or Context Source, possibly overriding the
-    // requested duration" — a year-2099 request is clamped to the ceiling.
-    let stored = body["expiresAt"].as_str().expect("expiresAt");
-    assert!(
-        stored < "2099-01-01T00:00:00Z",
-        "a requested lifetime beyond the broker ceiling must be overridden: {body}"
-    );
-    assert!(
-        stored > "2026-08-17T00:00:00Z",
-        "the clamp must still leave the map usable: {body}"
-    );
+    // TS 104 175 14.3.4: "Perform an update operation on the target Entity
+    // Map using the fields specified"; the ceiling of the broker is on the
+    // lifetime it assigns when it creates the map (ETSI 067_01).
+    assert_eq!(body["expiresAt"], "2099-01-01T00:00:00Z", "{body}");
     // the output-only members were NOT overwritten by the client
     assert!(
         !body["entityMap"]

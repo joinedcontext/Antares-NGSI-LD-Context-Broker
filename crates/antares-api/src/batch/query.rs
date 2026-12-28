@@ -322,8 +322,18 @@ async fn fed_matches(
             // 6.3.17 scopes NGSILD-Warning to GET /entities(/{id}) — collected
             // here for the log only, never emitted on entityOperations/query
             let mut warnings = Vec::new();
-            let fed =
-                crate::federation::fed_query(st, tenant, headers, ctx, vp, &mut warnings).await?;
+            let fed = crate::federation::fed_query_in(
+                st,
+                tenant,
+                headers,
+                ctx,
+                vp,
+                &mut warnings,
+                false,
+                true,
+            )
+            .await?
+            .0;
             for w in &warnings {
                 tracing::debug!("distributed query warning (batch query): {w}");
             }

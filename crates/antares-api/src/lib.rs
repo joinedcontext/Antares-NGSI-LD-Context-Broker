@@ -1539,7 +1539,7 @@ mod clause_5_2_43 {
             .await;
             assert_eq!(st, StatusCode::CREATED, "{body}");
         }
-        let q = "entityOperations/query";
+        let q = "entityOperations/query?local=true";
         let with_ordering = |o: serde_json::Value| json!({"type": "Query", "entities": [{"type": "Vehicle"}], "ordering": o});
         let (st, body) = send(
             &app,
@@ -1612,7 +1612,7 @@ mod clause_5_2_43 {
         let (st, body) = send(
             &app,
             "GET",
-            "entities?type=Vehicle&orderBy=location;dist-asc&orderFrom=[8,40]&orderGeometry=Point",
+            "entities?type=Vehicle&local=true&orderBy=location;dist-asc&orderFrom=[8,40]&orderGeometry=Point",
             None,
         )
         .await;

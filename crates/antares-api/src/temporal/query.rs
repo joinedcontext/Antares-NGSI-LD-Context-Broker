@@ -555,6 +555,7 @@ const QUERY_PARAMS: &[&str] = &[
     "splitEntities",
     "expandValues",
     "jsonKeys",
+    "langProperties",
 ];
 
 /// 5.7.4.3 expandValues: the same 4.9 EXAMPLE 12 coercion as the entity
@@ -565,15 +566,7 @@ fn expand_q_values(
     params: &HashMap<String, String>,
     ctx: &Context,
 ) -> antares_ql::QNode {
-    antares_ql::eval::apply_expand_values(
-        ast,
-        antares_ql::eval::expansion_list(
-            params.get("expandValues").map(String::as_str),
-            params.get("jsonKeys").map(String::as_str),
-        )
-        .as_deref(),
-        ctx,
-    )
+    crate::repr::value_lists(ast, params, ctx)
 }
 
 /// One 5.7.4 request as every stage after the narrowing reads it; `params`

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 //! Discovery: /types and /attributes (5.7.5–5.7.10; resources 6.25–6.28).
 
+use crate::federation::Discovery;
 use crate::negotiate::*;
 use crate::state::AppState;
 use antares_model::NgsiError;
@@ -222,6 +223,157 @@ fn mark_partial(resp: &mut Response, partial: bool, alias: &str) {
 }
 
 use antares_model::is_meta;
+
+/// 10.6.2: the discovery answers of the Context Sources whose registrations
+/// match `spec` and support the operation, for the caller to merge with its
+/// own, and the NGSILD-Warning values to answer with.
+///
+/// Nothing is asked for a caller an access policy narrows: a list of names
+/// carries no Entity the narrowing could be checked against, so the answer
+/// stays with what this broker can check.
+struct Remote {
+    answers: Vec<crate::federation::Discovered>,
+    warnings: Vec<String>,
+}
+
+impl Remote {
+    #[allow(clippy::too_many_arguments)] // one param per part of the forwarded request
+    async fn ask(
+        st: &AppState,
+        tenant: &antares_model::TenantId,
+        headers: &HeaderMap,
+        params: &std::collections::HashMap<String, String>,
+        ctx: &std::sync::Arc<antares_jsonld::Context>,
+        narrowed: bool,
+        what: Discovery<'_>,
+    ) -> Result<Self, NgsiError> {
+        let mut warnings = Vec::new();
+        let answers = if narrowed || !crate::federation::active(params) {
+            Vec::new()
+        } else {
+            crate::federation::fed_discovery(st, tenant, headers, ctx, what, &mut warnings).await?
+        };
+        Ok(Self { answers, warnings })
+    }
+
+    /// `resp` with the warnings of the sources, and the one a cut fold gives.
+    fn warned(&self, mut resp: Response, partial: bool, st: &AppState) -> ApiResult<Response> {
+        mark_partial(&mut resp, partial, &st.host_alias);
+        crate::paging::attach_warnings(&mut resp, &self.warnings);
+        Ok(resp)
+    }
+
+    /// The registered Entity types and Attributes a source answered with:
+    /// a type or an Attribute it did not register is not its to report.
+    fn types(&self) -> TypeStats {
+        let mut out = TypeStats::new();
+        for a in &self.answers {
+            // EntityTypeList (Table 5.2.6.10.5-1): the names alone
+            for t in a.names(a.body.get("typeList")) {
+                if a.reg.ent_types.is_empty() || a.reg.ent_types.contains(&t) {
+                    out.entry(t).or_default();
+                }
+            }
+            for e in a.elements(&["EntityType", "EntityTypeInfo"]) {
+                let Some(t) = a.name(e.get("typeName").or_else(|| e.get("id"))) else {
+                    continue;
+                };
+                if !a.reg.ent_types.is_empty() && !a.reg.ent_types.contains(&t) {
+                    continue;
+                }
+                let (count, attrs) = out.entry(t).or_default();
+                *count = count.saturating_add(as_count(e.get("entityCount")));
+                for n in a.names(e.get("attributeNames")) {
+                    if a.reg.covers_attr(&n) {
+                        attrs.entry(n).or_default();
+                    }
+                }
+                for d in e
+                    .get("attributeDetails")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(n) = a
+                        .name(d.get("attributeName").or_else(|| d.get("id")))
+                        .filter(|n| a.reg.covers_attr(n))
+                    {
+                        attrs
+                            .entry(n)
+                            .or_default()
+                            .extend(strings(d.get("attributeTypes")));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The Attribute view of the same answers.
+    fn attrs(&self) -> AttrStats {
+        let mut out = AttrStats::new();
+        for a in &self.answers {
+            for n in a.names(a.body.get("attributeList")) {
+                if a.reg.covers_attr(&n) {
+                    out.entry(n).or_default();
+                }
+            }
+            for e in a.elements(&["Attribute"]) {
+                let Some(n) = a
+                    .name(e.get("attributeName").or_else(|| e.get("id")))
+                    .filter(|n| a.reg.covers_attr(n))
+                else {
+                    continue;
+                };
+                let mut etypes = a.names(e.get("typeNames"));
+                if !a.reg.ent_types.is_empty() && !etypes.is_empty() {
+                    etypes.retain(|t| a.reg.ent_types.contains(t));
+                    if etypes.is_empty() {
+                        continue; // only Entities of types it did not register
+                    }
+                }
+                let (count, atypes, types) = out.entry(n).or_default();
+                *count = count.saturating_add(as_count(e.get("attributeCount")));
+                atypes.extend(strings(e.get("attributeTypes")));
+                types.extend(etypes);
+            }
+        }
+        out
+    }
+}
+
+fn as_count(v: Option<&Value>) -> usize {
+    v.and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+fn strings(v: Option<&Value>) -> impl Iterator<Item = String> + '_ {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn merge_types(into: &mut TypeStats, from: TypeStats) {
+    for (t, (count, attrs)) in from {
+        let have = into.entry(t).or_default();
+        have.0 = have.0.saturating_add(count);
+        for (a, kinds) in attrs {
+            have.1.entry(a).or_default().extend(kinds);
+        }
+    }
+}
+
+fn merge_attrs(into: &mut AttrStats, from: AttrStats) {
+    for (a, (count, kinds, types)) in from {
+        let have = into.entry(a).or_default();
+        have.0 = have.0.saturating_add(count);
+        have.1.extend(kinds);
+        have.2.extend(types);
+    }
+}
 
 /// type IRI → (entity count, attr IRI → attribute types seen)
 type TypeStats = BTreeMap<String, (usize, BTreeMap<String, BTreeSet<String>>)>;
@@ -827,10 +979,14 @@ pub async fn entity_types(
                     (stats.collect(), partial)
                 }),
         };
-        let (stats, partial) = match listed {
+        let (mut stats, partial) = match listed {
             Some(listed) => listed,
             None => type_stats(&st, &tenant, max, Narrow::Tenant, view).await?,
         };
+        let asked = Discovery::Types { details };
+        let remote =
+            Remote::ask(&st, &tenant, &headers, &params, &ctx, view.is_some(), asked).await?;
+        merge_types(&mut stats, remote.types());
         let payload = if details {
             Value::Array(
                 stats
@@ -853,9 +1009,8 @@ pub async fn entity_types(
             })
         };
         let mut resp = respond(StatusCode::OK, payload, &ctx, accept, &tenant);
-        mark_partial(&mut resp, partial, &st.host_alias);
         filter.mark(&st.host_alias, resp.headers_mut());
-        Ok::<_, ApiError>(resp)
+        remote.warned(resp, partial, &st)
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -886,7 +1041,7 @@ pub async fn entity_type_info(
         // attributeDetails (5.2.26), so the fold asks the datastore for those
         // and the ceiling applies to them — a tenant of 100M entities with 50
         // Buildings answers exactly, instead of from the tenant's first page.
-        let (stats, partial) = type_stats(
+        let (mut stats, partial) = type_stats(
             &st,
             &tenant,
             *crate::bounds::MAX_FOLD_DOCS,
@@ -894,13 +1049,16 @@ pub async fn entity_type_info(
             view.as_ref().map(|r| (r, &*ctx)),
         )
         .await?;
+        let asked = Discovery::Type(&iri);
+        let remote =
+            Remote::ask(&st, &tenant, &headers, &params, &ctx, view.is_some(), asked).await?;
+        merge_types(&mut stats, remote.types());
         let Some((count, attrs)) = stats.get(&iri) else {
-            let mut resp = ApiError::from(NgsiError::ResourceNotFound(format!(
+            let missing = ApiError::from(NgsiError::ResourceNotFound(format!(
                 "no entities of type {type_name}"
             )))
             .into_response();
-            mark_partial(&mut resp, partial, &st.host_alias);
-            return Ok(resp);
+            return remote.warned(missing, partial, &st);
         };
         let attr_details: Vec<Value> = attrs
             .iter()
@@ -921,9 +1079,8 @@ pub async fn entity_type_info(
             "attributeDetails": attr_details,
         });
         let mut resp = respond(StatusCode::OK, payload, &ctx, accept, &tenant);
-        mark_partial(&mut resp, partial, &st.host_alias);
         filter.mark(&st.host_alias, resp.headers_mut());
-        Ok::<_, ApiError>(resp)
+        remote.warned(resp, partial, &st)
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -950,11 +1107,15 @@ pub async fn attributes(
         let view = view.as_ref().map(|r| (r, &*ctx));
         let max = *crate::bounds::MAX_FOLD_DOCS;
         // From the attribute catalogue; a backend without one folds.
-        let (stats, partial) = match type_shapes(&st, &tenant, max, view).await? {
+        let (mut stats, partial) = match type_shapes(&st, &tenant, max, view).await? {
             Some((shapes, partial)) => (attrs_of(shapes), partial),
             None => attr_stats(&st, &tenant, max, Narrow::Tenant, view).await?,
         };
         let details = params.get("details").map(String::as_str) == Some("true");
+        let asked = Discovery::Attrs { details };
+        let remote =
+            Remote::ask(&st, &tenant, &headers, &params, &ctx, view.is_some(), asked).await?;
+        merge_attrs(&mut stats, remote.attrs());
         let payload = if details {
             Value::Array(
                 stats
@@ -977,9 +1138,8 @@ pub async fn attributes(
             })
         };
         let mut resp = respond(StatusCode::OK, payload, &ctx, accept, &tenant);
-        mark_partial(&mut resp, partial, &st.host_alias);
         filter.mark(&st.host_alias, resp.headers_mut());
-        Ok::<_, ApiError>(resp)
+        remote.warned(resp, partial, &st)
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -1013,7 +1173,7 @@ pub async fn attribute_info(
         // attributeCount, attributeTypes and typeNames (5.2.28) are all
         // properties of the entities that CARRY this attribute; the rest of
         // the tenant is not read.
-        let (stats, partial) = attr_stats(
+        let (mut stats, partial) = attr_stats(
             &st,
             &tenant,
             *crate::bounds::MAX_FOLD_DOCS,
@@ -1021,13 +1181,16 @@ pub async fn attribute_info(
             view.as_ref().map(|r| (r, &*ctx)),
         )
         .await?;
+        let asked = Discovery::Attr(&iri);
+        let remote =
+            Remote::ask(&st, &tenant, &headers, &params, &ctx, view.is_some(), asked).await?;
+        merge_attrs(&mut stats, remote.attrs());
         let Some((count, attr_types, etypes)) = stats.get(&iri) else {
-            let mut resp = ApiError::from(NgsiError::ResourceNotFound(format!(
+            let missing = ApiError::from(NgsiError::ResourceNotFound(format!(
                 "attribute {attr} not found"
             )))
             .into_response();
-            mark_partial(&mut resp, partial, &st.host_alias);
-            return Ok(resp);
+            return remote.warned(missing, partial, &st);
         };
         let payload = json!({
             "id": iri,
@@ -1038,9 +1201,8 @@ pub async fn attribute_info(
             "typeNames": etypes.iter().map(|t| ctx.compact_iri(t)).collect::<Vec<_>>(),
         });
         let mut resp = respond(StatusCode::OK, payload, &ctx, accept, &tenant);
-        mark_partial(&mut resp, partial, &st.host_alias);
         filter.mark(&st.host_alias, resp.headers_mut());
-        Ok::<_, ApiError>(resp)
+        remote.warned(resp, partial, &st)
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -1467,6 +1629,48 @@ mod discovery_folds {
             assert_eq!(ids, want, "page {page}");
             assert!(!more, "page {page}: the whole tenant was read");
         }
+    }
+
+    /// 10.6.2: a source's answer is merged with the local one, less the types
+    /// and Attributes its registration does not cover (4.3.6.1).
+    #[test]
+    fn a_sources_answer_counts_only_within_its_registration() {
+        let reg = crate::federation::FedReg {
+            ent_types: vec![BUILDING.into()],
+            attrs: Some(vec![V.into()]),
+            ..Default::default()
+        };
+        let remote = Remote {
+            answers: vec![
+                crate::federation::Discovered::of(
+                    reg.clone(),
+                    json!({"type": "EntityTypeInfo", "typeName": "Building", "entityCount": 2,
+                        "attributeDetails": [
+                            {"attributeName": "v", "attributeTypes": ["Property"]},
+                            {"attributeName": "r", "attributeTypes": ["Relationship"]}]}),
+                ),
+                crate::federation::Discovered::of(
+                    reg.clone(),
+                    json!({"type": "EntityTypeList", "typeList": ["Building", "Sensor"]}),
+                ),
+                crate::federation::Discovered::of(
+                    reg,
+                    json!([{"type": "Attribute", "attributeName": "v", "typeNames": ["Sensor"]},
+                           {"type": "Attribute", "attributeName": "v", "attributeCount": 3,
+                            "typeNames": ["Building", "Sensor"]}]),
+                ),
+            ],
+            warnings: Vec::new(),
+        };
+        let mut types = TypeStats::from([(BUILDING.into(), (1, BTreeMap::new()))]);
+        merge_types(&mut types, remote.types());
+        assert_eq!(types.keys().collect::<Vec<_>>(), [BUILDING]);
+        let (count, attrs) = &types[BUILDING];
+        assert_eq!(*count, 3);
+        assert_eq!(attrs.keys().collect::<Vec<_>>(), [V]);
+        let attrs = remote.attrs();
+        assert_eq!(attrs[V].0, 3);
+        assert_eq!(attrs[V].2, BTreeSet::from([BUILDING.to_owned()]));
     }
 
     /// A complete answer carries no warning; a truncated one carries exactly

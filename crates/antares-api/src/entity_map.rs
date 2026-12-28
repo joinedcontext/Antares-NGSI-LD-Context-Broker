@@ -244,7 +244,9 @@ fn clamp_expiry(doc: &mut Value) {
     }
 }
 
-/// 5.14.2.4: set the expiresAt of a map as it is stored now, clamped;
+/// 5.14.2.4: set the expiresAt of a map as it is stored now, to the instant
+/// asked for (the broker's ceiling binds the lifetime it assigns, 5.2.39; how
+/// many maps a Tenant holds is what [`MAX_MAPS_PER_TENANT`] bounds);
 /// `false` when the map is gone (a deleted map is not resurrected).
 pub(crate) async fn map_set_expiry(
     st: &AppState,
@@ -252,15 +254,11 @@ pub(crate) async fn map_set_expiry(
     id: &str,
     expires: &str,
 ) -> Result<bool, NgsiError> {
-    let mut want = json!({"expiresAt": expires});
-    clamp_expiry(&mut want);
     Ok(st
         .store
         .mutate(tenant, Kind::EntityMap, id, |d| {
             if let Some(o) = d.as_object_mut() {
-                if let Some(e) = want.get("expiresAt") {
-                    o.insert("expiresAt".into(), e.clone());
-                }
+                o.insert("expiresAt".into(), json!(expires));
             }
             Ok::<_, std::convert::Infallible>(())
         })
