@@ -179,13 +179,20 @@ ETSI_RESULTS="${ETSI_RESULTS_DIR:-$RESULTS-etsi}"
 [ "$RUN_OURS" = 1 ] || RESULTS="$ETSI_RESULTS"
 mkdir -p "$RESULTS"
 
+# The exit traps delete the fetched suite and the stack. A timescale-nats cell
+# lost its suite as the background roll started, so only this shell may run
+# them; a forked one that tries says so in the log.
+main_shell() {
+  [ "$BASHPID" = "$$" ] || { echo "exit trap in forked shell $BASHPID, skipped" >&2; return 1; }
+}
+
 # 0. The official suite, fetched for this run only (dev/etsi-upstream.sh):
 # a temp clone plus its own venv, removed on exit. Forge unreachable skips
 # that copy — reported, never gated; ours still runs and gates.
 ETSI_OK=0
 if [ "$RUN_ETSI" = 1 ]; then
   ETSI_TMP=$(mktemp -d)
-  trap 'rm -rf "$ETSI_TMP"' EXIT
+  trap 'main_shell && rm -rf "$ETSI_TMP"' EXIT
   mkdir -p "$ETSI_RESULTS"
   ETSI_BASELINE="${ETSI_BASELINE:-conformance/etsi-baseline/${ETSI_BASELINE_CELL:-$STORE}.txt}"
   rm -f "$ETSI_RESULTS"/upstream-changed.*
@@ -408,7 +415,7 @@ teardown() {
     [ "${KEEP_UP:-}" = 1 ] || "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
   fi
 }
-trap teardown EXIT
+trap 'main_shell && teardown' EXIT
 
 # 4b. The suite's @context from this checkout, not from GitHub on `dev`:
 # teardown puts the rewritten files back. A caller that already
