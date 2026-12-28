@@ -83,7 +83,7 @@ services:
       ANTARES_PUBLIC_URL: http://localhost:9090
       ANTARES_STORE: ${STORE:-memory}
       # the TTF 206 cases create 20 instances: the 6.3.10 ceiling they expect
-      ANTARES_TEMPORAL_INSTANCE_LIMIT: "9"
+      ANTARES_TEMPORAL_INSTANCE_LIMIT: ${ANTARES_TEMPORAL_INSTANCE_LIMIT:-9}
       # Each broker owns its own database, so one process per store is the
       # deployment shape the default bus assumes.
       ANTARES_ALLOW_SHARED_LOCAL: "1"
@@ -106,7 +106,7 @@ services:
       ANTARES_PUBLIC_URL: http://localhost:9091
       ANTARES_STORE: ${STORE:-memory}
       # the TTF 206 cases create 20 instances: the 6.3.10 ceiling they expect
-      ANTARES_TEMPORAL_INSTANCE_LIMIT: "9"
+      ANTARES_TEMPORAL_INSTANCE_LIMIT: ${ANTARES_TEMPORAL_INSTANCE_LIMIT:-9}
       # Each broker owns its own database, so one process per store is the
       # deployment shape the default bus assumes.
       ANTARES_ALLOW_SHARED_LOCAL: "1"
@@ -129,7 +129,7 @@ services:
       ANTARES_PUBLIC_URL: http://localhost:9092
       ANTARES_STORE: ${STORE:-memory}
       # the TTF 206 cases create 20 instances: the 6.3.10 ceiling they expect
-      ANTARES_TEMPORAL_INSTANCE_LIMIT: "9"
+      ANTARES_TEMPORAL_INSTANCE_LIMIT: ${ANTARES_TEMPORAL_INSTANCE_LIMIT:-9}
       # Each broker owns its own database, so one process per store is the
       # deployment shape the default bus assumes.
       ANTARES_ALLOW_SHARED_LOCAL: "1"
@@ -152,7 +152,7 @@ services:
       ANTARES_PUBLIC_URL: http://localhost:9093
       ANTARES_STORE: ${STORE:-memory}
       # the TTF 206 cases create 20 instances: the 6.3.10 ceiling they expect
-      ANTARES_TEMPORAL_INSTANCE_LIMIT: "9"
+      ANTARES_TEMPORAL_INSTANCE_LIMIT: ${ANTARES_TEMPORAL_INSTANCE_LIMIT:-9}
       # Each broker owns its own database, so one process per store is the
       # deployment shape the default bus assumes.
       ANTARES_ALLOW_SHARED_LOCAL: "1"
@@ -175,7 +175,7 @@ services:
       ANTARES_PUBLIC_URL: http://localhost:9094
       ANTARES_STORE: ${STORE:-memory}
       # the TTF 206 cases create 20 instances: the 6.3.10 ceiling they expect
-      ANTARES_TEMPORAL_INSTANCE_LIMIT: "9"
+      ANTARES_TEMPORAL_INSTANCE_LIMIT: ${ANTARES_TEMPORAL_INSTANCE_LIMIT:-9}
       # Each broker owns its own database, so one process per store is the
       # deployment shape the default bus assumes.
       ANTARES_ALLOW_SHARED_LOCAL: "1"
