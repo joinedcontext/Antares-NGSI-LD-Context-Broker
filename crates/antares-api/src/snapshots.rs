@@ -706,6 +706,14 @@ async fn evict_over_cap(st: &AppState, tenant: &TenantId, keep: &str) -> Result<
     Ok(())
 }
 
+/// Tables 13.2.3.1-1 and 13.4.3.1-1 of TS 104 176: 202 Accepted, with the
+/// Location of the Snapshot that is being filled.
+fn accepted(id: &str, tenant: &TenantId) -> Response {
+    let mut resp = created(format!("/ngsi-ld/v1/snapshots/{id}"), tenant);
+    *resp.status_mut() = StatusCode::ACCEPTED;
+    resp
+}
+
 // ---------- 5.16.1 Create Snapshot (POST /snapshots, 6.36.3.1) ----------
 
 pub async fn create_snapshot(
@@ -737,7 +745,7 @@ pub async fn create_snapshot(
         crate::spawn(async move {
             fill_snapshot(&st2, &t2, &id2).await;
         });
-        Ok::<_, ApiError>(created(format!("/ngsi-ld/v1/snapshots/{id}"), &tenant))
+        Ok::<_, ApiError>(accepted(&id, &tenant))
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -1315,6 +1323,12 @@ pub async fn purge_snapshots(
             .into_iter()
             .filter(|meta| is_snapshot(meta) && purge_q_matches(&ast, meta, &ctx))
             .collect();
+        // Table 13.2.3.2-2: "a filter not matching any Snapshots"
+        if victims.is_empty() {
+            return Err(
+                NgsiError::ResourceNotFound("no snapshot matches the filter".into()).into(),
+            );
+        }
         for meta in victims {
             if let Some(id) = meta.get("id").and_then(Value::as_str) {
                 snap_remove(&st, &tenant, id, &meta).await;
@@ -1485,7 +1499,7 @@ pub async fn clone_snapshot(
         crate::spawn(async move {
             clone_fill(&st2, &t2, &sid, &nid).await;
         });
-        Ok::<_, ApiError>(created(format!("/ngsi-ld/v1/snapshots/{new_id}"), &tenant))
+        Ok::<_, ApiError>(accepted(&new_id, &tenant))
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -1982,7 +1996,7 @@ mod clause_5_16 {
             "receiverInfo": [{"key": "X-A", "value": "1"}],
             "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
         let (status, headers, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &snap).await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         let loc = header(&headers, "Location").expect("Location").to_owned();
         let patch = json!({"endpoint": null, "receiverInfo": "urn:ngsi-ld:null",
             "snapshotPriority": null, "snapshotLifetime": "urn:ngsi-ld:null"});
@@ -2025,7 +2039,7 @@ mod clause_5_16 {
         let ok = json!({"type": "Snapshot",
             "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
         let (status, headers, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &ok).await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         let loc = header(&headers, "Location").expect("Location").to_owned();
         let (status, _, b) = send(
             &st,
@@ -2062,7 +2076,7 @@ mod clause_5_16 {
         let doc = json!({"type": "Snapshot",
             "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
         let (status, headers, body) = post_json(st, "/ngsi-ld/v1/snapshots", &doc).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let loc = header(&headers, "Location").expect("Location").to_owned();
         for _ in 0..200 {
             let (_, _, b) = send(st, "GET", &loc, None, &[]).await;
@@ -2180,7 +2194,7 @@ mod clause_5_16 {
             "snapshotPriority": 3,
             "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
         let (status, _, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &doc).await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         doc["snapshotPriority"] = json!(9);
         let (status, _, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &doc).await;
         assert_eq!(status, StatusCode::CONFLICT, "{b}");
@@ -2254,7 +2268,7 @@ mod clause_5_16 {
             &[],
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         let loc = header(&headers, "Location").expect("Location").to_owned();
         let (_, _, got) = send(&st, "GET", &loc, None, &[]).await;
         assert!(
@@ -2292,7 +2306,7 @@ mod clause_5_16 {
                 "temporalQ": {"timerel": "after", "timeAt": "2000-01-01T00:00:00Z",
                     "timeproperty": "createdAt"}}]});
         let (status, headers, body) = post_json(&st, "/ngsi-ld/v1/snapshots", &doc).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let loc = header(&headers, "Location").expect("Location").to_owned();
         let mut ready = Value::Null;
         for _ in 0..200 {
@@ -2597,7 +2611,7 @@ mod clause_5_16 {
             &[],
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let loc = header(&headers, "Location").expect("Location");
         loc.rsplit('/').next().expect("clone id").to_owned()
     }
@@ -2797,7 +2811,7 @@ mod clause_5_16 {
             "temporalQ": {"timerel": "between", "timeAt": "2026-01-02T00:00:00Z",
                           "endTimeAt": "2026-01-04T00:00:00Z"}}]});
         let (status, headers, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &doc).await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         let sid = header(&headers, "Location")
             .and_then(|l| l.rsplit('/').next())
             .expect("id")

@@ -388,7 +388,7 @@ async fn snapshot_receiver_info_is_stored_encrypted() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let auth = tokio::time::timeout(std::time::Duration::from_secs(10), received.recv())
         .await
         .expect("a SnapshotNotification within 10 s")
