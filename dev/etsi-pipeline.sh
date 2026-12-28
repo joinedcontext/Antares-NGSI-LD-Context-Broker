@@ -167,6 +167,12 @@ case "$TESTSUITE" in
   both) RUN_OURS=1 RUN_ETSI=1 ;;
   *) echo "unknown TESTSUITE=$TESTSUITE (ours|etsi|both)"; exit 2 ;;
 esac
+# Our copy's 206 cases read a 20-instance history against a ceiling of 9.
+# The official copy pages by firstN/lastN (TS 104 176 6.4.7.3) and expects
+# whole histories, so it runs on the broker's default. Under `both` the one
+# stack keeps ours, and 7 official TPs that read more than 9 instances fail.
+[ "$RUN_OURS" = 1 ] && ceiling=9 || ceiling=1000
+export ANTARES_TEMPORAL_INSTANCE_LIMIT="${ANTARES_TEMPORAL_INSTANCE_LIMIT:-$ceiling}"
 ETSI_RESULTS="${ETSI_RESULTS_DIR:-$RESULTS-etsi}"
 # the official copy alone: the run's own files (samples, shim and roll
 # logs) go to its results dir
@@ -315,7 +321,7 @@ if [ "${WASM:-0}" = 1 ]; then
         -e ANTARES_STORE="$STORE" -e ANTARES_FILE="/data/antares-$port.redb" \
         -e ANTARES_SWEEP_SECS="${ANTARES_SWEEP_SECS:-2}" \
         -e ANTARES_HOST_ALIAS="antares$((port - 9089))" \
-        -e ANTARES_TEMPORAL_INSTANCE_LIMIT=9 \
+        -e ANTARES_TEMPORAL_INSTANCE_LIMIT="$ANTARES_TEMPORAL_INSTANCE_LIMIT" \
         -e ANTARES_PUBLIC_URL="http://localhost:$port" \
         -v "$WASM_STORE_DIR:/data" \
         antares-wasm-local:latest "$port" >/dev/null \
@@ -327,7 +333,7 @@ if [ "${WASM:-0}" = 1 ]; then
       ANTARES_STORE="$STORE" ANTARES_FILE="$WASM_STORE_DIR/antares-$port.redb" \
       ANTARES_SWEEP_SECS="${ANTARES_SWEEP_SECS:-2}" \
       ANTARES_HOST_ALIAS="antares$((port - 9089))" \
-      ANTARES_TEMPORAL_INSTANCE_LIMIT=9 \
+      ANTARES_TEMPORAL_INSTANCE_LIMIT="$ANTARES_TEMPORAL_INSTANCE_LIMIT" \
       ANTARES_PUBLIC_URL="http://localhost:$port" \
         node www/node-shim.mjs "$port" > "$RESULTS/shim-$port.log" 2>&1 &
       WASM_PIDS+=($!)
