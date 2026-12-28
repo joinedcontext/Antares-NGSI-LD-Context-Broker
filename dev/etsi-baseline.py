@@ -131,11 +131,16 @@ def read_run(results):
 
 
 def incomplete_runs(results):
-    """robot runs (one console log each) that left no output.xml"""
+    """robot runs (one console log each) that left no result file
+
+    CI artifacts carry log.html alone, which robot writes from a finished
+    output.xml.
+    """
     out = []
     for log in sorted(glob.glob(os.path.join(results, "*-console.log"))):
         name = os.path.basename(log)[: -len("-console.log")]
-        if not os.path.exists(os.path.join(results, name, "output.xml")):
+        files = (os.path.join(results, name, f) for f in ("output.xml", "log.html"))
+        if not any(map(os.path.exists, files)):
             out.append(name)
     return out
 
@@ -221,7 +226,7 @@ def check(results, baseline_path):
         )
         status = "NOBASELINE"
         if broken:
-            md += f"\n**incomplete:** no output.xml for {', '.join(broken)}\n"
+            md += f"\n**incomplete:** no output.xml or log.html for {', '.join(broken)}\n"
             status = "FAIL"
         write_outputs(results, status, result, md)
         return 1 if status == "FAIL" else 0
@@ -361,7 +366,7 @@ def write(results, baseline_path):
     # died would pass those TPs off as green
     broken = incomplete_runs(results)
     if broken:
-        sys.exit(f"{results}: no output.xml for {', '.join(broken)} — not a whole run")
+        sys.exit(f"{results}: no output.xml or log.html for {', '.join(broken)} — not a whole run")
     failing = sorted(tp for tp, e in run.items() if e["status"] != "PASS")
     cell = os.path.splitext(os.path.basename(baseline_path))[0]
     lines = [
@@ -689,6 +694,11 @@ def selftest():
         (r / "Broken-console.log").write_text("robot died\n")
         rc, res = check_(r, base)
         assert rc == 1 and res["incomplete"] == ["Broken"], res
+        # the same run from a CI artifact, which carries log.html only
+        (r / "Broken").mkdir()
+        (r / "Broken" / "log.html").write_text("<html>")
+        rc, res = check_(r, base)
+        assert rc == 0 and not res["incomplete"], res
         # fetched but no TP ran: red, also before the cell has a baseline
         for bl in (base, tmp / "none.txt"):
             run(r, [], b, changed=diff)
