@@ -238,7 +238,7 @@ Create Snapshot At B1
     &{headers}=    Create Dictionary    Content-Type=application/json
     ${response}=    POST    url=${b1_url}/snapshots    json=${payload}    headers=${headers}
     ...    expected_status=any
-    Should Be Equal As Integers    ${response.status_code}    201
+    Should Be Equal As Integers    ${response.status_code}    202
     ${loc}=    Get From Dictionary    ${response.headers}    Location
     ${loc}=    Evaluate    "${loc}".replace("/ngsi-ld/v1", "")
     RETURN    ${loc}

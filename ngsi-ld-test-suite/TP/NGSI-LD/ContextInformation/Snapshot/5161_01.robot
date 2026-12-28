@@ -24,7 +24,7 @@ ${slow}=    urn:ngsi-ld:Vehicle:snapslow
 
 *** Test Cases ***
 5161_01_01 Create Snapshot Freezes The Query Results
-    [Documentation]    5.16.1.4: 201 + Location; status preparing→success
+    [Documentation]    TS 104 176 13.2.3.1: 202 + Location; status preparing→success
     ...    with per-query details; 6.3.22: NGSILD-Snapshot scopes queries to
     ...    the frozen copy (header echoed), and later changes to the live
     ...    entity must NOT appear in the snapshot.
@@ -91,7 +91,7 @@ ${slow}=    urn:ngsi-ld:Vehicle:snapslow
     Check Response Status Code    400    ${response.status_code}
 
     ${response}=    POST    url=${url}${loc}/clone    data={"type": "Snapshot", "snapshotPriority": 9}    headers=${headers}    expected_status=any
-    Check Response Status Code    201    ${response.status_code}
+    Check Response Status Code    202    ${response.status_code}
     ${cloc}=    Get From Dictionary    ${response.headers}    Location
     ${cloc}=    Evaluate    "${cloc}".replace("/ngsi-ld/v1", "")
     ${clone}=    Wait Until Ready    ${cloc}
@@ -150,7 +150,7 @@ ${slow}=    urn:ngsi-ld:Vehicle:snapslow
     ${response}=    POST    url=${url}/snapshots
     ...    data={"type": "Snapshot", "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}], "q": "speed>50"}]}
     ...    headers=${headers}    expected_status=any
-    Check Response Status Code    201    ${response.status_code}
+    Check Response Status Code    202    ${response.status_code}
     ${loc}=    Get From Dictionary    ${response.headers}    Location
     ${loc}=    Evaluate    "${loc}".replace("/ngsi-ld/v1", "")
 
@@ -182,7 +182,7 @@ Create Snapshot
     [Arguments]    ${payload}
     &{headers}=    Create Dictionary    Content-Type=application/json
     ${response}=    POST    url=${url}/snapshots    data=${payload}    headers=${headers}    expected_status=any
-    Check Response Status Code    201    ${response.status_code}
+    Check Response Status Code    202    ${response.status_code}
     ${loc}=    Get From Dictionary    ${response.headers}    Location
     ${loc}=    Evaluate    "${loc}".replace("/ngsi-ld/v1", "")
     RETURN    ${loc}

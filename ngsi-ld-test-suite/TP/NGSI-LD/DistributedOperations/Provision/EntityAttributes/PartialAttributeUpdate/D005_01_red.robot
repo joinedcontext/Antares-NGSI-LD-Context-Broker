@@ -40,13 +40,15 @@ D005_01_red Partial Partial Attribute Update
     Should Be True    ${stub_count} > 0
     ${request_payload}=    Get Request Body
     ${payload}=    Evaluate    json.loads('''${request_payload}''')    json
-    Should Contain    ${payload}    speed
+    # the fragment names its target again; what travels is the Attribute itself
+    Should Be Equal As Integers    ${payload}[value]    99
 
     ${stub_count}=    Get Stub Count    PATCH    /broker2/ngsi-ld/v1/entities/${entity_id}/attrs/${attribute_id}
     Should Be True    ${stub_count} > 0
     ${request_payload}=    Get Request Body
     ${payload}=    Evaluate    json.loads('''${request_payload}''')    json
-    Should Contain    ${payload}    speed
+    # the fragment names its target again; what travels is the Attribute itself
+    Should Be Equal As Integers    ${payload}[value]    99
 
 
 *** Keywords ***

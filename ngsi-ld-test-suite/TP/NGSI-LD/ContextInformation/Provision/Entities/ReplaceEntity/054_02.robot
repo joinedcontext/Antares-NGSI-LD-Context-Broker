@@ -23,7 +23,7 @@ ${entity_replacement_filename}      building-locatedAt-and-name.json
     invalidUri    400
 054_02_02 Replace An Existing Entity Without Giving An Id
     [Tags]    e-replace    5_6_18    6_5_3_3    since_v1.6.1
-    ${EMPTY}    400
+    ${EMPTY}    405
 054_02_03 Replace An Existing Entity Giving A Nonexistent Id
     [Tags]    e-replace    5_6_18    6_5_3_3    since_v1.6.1
     urn:ngsi-ld:Building:Nonexistent    404
