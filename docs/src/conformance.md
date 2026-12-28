@@ -195,8 +195,8 @@ clone is data until the runner starts it; fetching executes nothing.
 
 ### The baseline
 
-The official copy does not pass completely on Antares, and `develop` moves
-under it, so its gate is relative. `conformance/etsi-baseline/<cell>.txt`
+The official copy passes completely on Antares at develop `373b4bc3`
+(2026-12-26), but `develop` moves, so its gate is relative. `conformance/etsi-baseline/<cell>.txt`
 names the upstream commit it was made at and every TP that failed there,
 one per line with a reason:
 
@@ -308,10 +308,10 @@ carries the fix. The current list:
 | 10 | spec | 4.5.19.0's unbounded period count contradicts the aggregation fixtures |
 | 11 | spec | Annex B maps `attributeCount`/`attributeDetails` to bare terms |
 | 13 | spec | TS 104 175 Table 5.2.6.5.2-1 calls `timeInterval` not applicable to CSR subscriptions; 12.4.2.4/12.4.7 define periodic CSR notification |
-| 14 | spec | TS 104 176 clause 5 answers a successful HEAD with 204, its 7.x GET/HEAD tables with 200 (Antares: 200) |
+| 14 | spec | TS 104 176 clause 5 answers a successful HEAD with 204, its 7.x GET/HEAD tables with 200 (Antares: 204) |
 | 15 | suite | 020_17 to 020_20 delete an Attribute of an Entity held only as a temporal evolution; 5.6.5.4 answers 404 |
 | 16 | suite | 020_19 and 020_20 expect a deleted scope as `[]`; 4.18 makes it `urn:ngsi-ld:null` |
-| 17 | spec | TS 104 176 answers Create and Clone Snapshot with 202, CIM 009 with 201, and names no version a client can prefer (Antares: 201) |
+| 17 | spec | TS 104 176 answers Create and Clone Snapshot with 202, CIM 009 with 201, and names no version a client can prefer (Antares: 202) |
 | 18 | suite | 021_08 expects temporal instances that fail `q`; 5.7.4.4 keeps only those that meet it |
 | 19 | suite | 037_11 and 041_03 query without Accept and expect ld+json pagination Links; 6.3.10 types them after the response |
 | 20 | suite | 051_04_01 expects 400 for an unknown @context id with `reload=true`; 5.13.5.4 raises ResourceNotFound first |
@@ -319,10 +319,11 @@ carries the fix. The current list:
 | 22 | suite | 046_22_08 reads a deleted three-instance Attribute as one object; 5.8.6 tombstones each instance with its datasetId |
 | 23 | suite | 046_05 percent-encodes the q of a Subscription body; Table 5.2.12-1 makes it a JSON string read as written |
 | 24 | spec | TS 104 176 9.4.3.1 and 9.4.3.2 carry each other's headings: Create Context Source Registration Subscription is headed GET/HEAD, Query is headed POST; Antares serves POST for create, GET for query |
-| 25 | suite | 054_02_02 and 056_02_02 expect 400 for PUT and PATCH on /entities; TS 104 176 6.3.2 raises 405 for a recognized but unsupported verb |
+| 25 | suite | 054_02_02 and 056_02_02 expect 400 for PUT and PATCH on /entities; TS 104 176 6.3.2 raises 405 for a recognized but unsupported verb; resolved on develop `373b4bc3` |
 | 26 | suite | 003_06_01 and 003_08_01 expect 207 for a batch whose Content-Type and @context disagree; TS 104 176 6.2.4 raises one BadRequestData error response |
 | 27 | suite | the 047 TPs take the initial csource notification TS 104 175 12.4.7 mandates for the one a registration triggers |
 | 28 | suite | integration/all-fixes TPs that over-specify: Link whitespace, `langProperties`, jsonKeys on a JsonProperty, `pick` only in a forward stub, a lastN page above the configured limit |
+| 29 | suite | develop `373b4bc3` asserts what the TS 104 175 family does not state: `langProperties`, `(A\|B)` as a type selection, a wrapped partial-update fragment, 400 for a distance order without `local=true`, a bare Null in `objectList` |
 
 Filing is manual; each entry carries the clause quotation and the
 proposed fix so it can be pasted into the ETSI tracker as is.
