@@ -360,6 +360,9 @@ pub async fn wire_nats(
             let store = store_for_reg.clone();
             let secret = key_for_reg.clone();
             let (tenant, id) = (tenant.clone(), id.to_owned());
+            // fired once the stream holds the delta; dropped unsent when the
+            // publish gives up, which ends the writer's wait as well
+            let (synced, landed) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 // Same contract as the subscription mirror: the row is
                 // committed, so a lost delta makes the registration invisible
@@ -425,7 +428,10 @@ pub async fn wire_nats(
                         .publish_registration(tenant.as_str(), &id, &delta, revision)
                         .await
                     {
-                        Ok(()) => return,
+                        Ok(()) => {
+                            let _ = synced.send(());
+                            return;
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 "registry delta publish attempt {} failed: {e}",
@@ -440,6 +446,7 @@ pub async fn wire_nats(
                      mirrored until the next restart"
                 );
             });
+            Some(landed)
         }));
 
         // 5.2.34 write side: a cooldown stamp is broadcast to the other api
@@ -2031,7 +2038,20 @@ mod tests {
             (m, w)
         };
         let sync = st.reg_sync.clone().expect("api role installs the sync");
-        sync(&tenant, &id, Some(&doc));
+        // answered once the stream holds the delta: the API awaits that
+        // before its 201, so the client's next request finds every pod told
+        let landed = sync(&tenant, &id, Some(&doc)).expect("the bus answers");
+        tokio::time::timeout(std::time::Duration::from_secs(10), landed)
+            .await
+            .expect("answered in time")
+            .expect("the publish landed");
+        let revision = NatsBus::connect(&url)
+            .await
+            .expect("connect")
+            .registration_revision(tenant.as_str(), &id)
+            .await
+            .expect("revision");
+        assert!(revision > 0, "answered before the stream held the delta");
         // the delta as the stream carries it
         let wire = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(d) = nats::next_delta(&mut raw).await {
