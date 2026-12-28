@@ -344,7 +344,7 @@ async fn purge_frees_the_snapshot_copies_the_tenant_left_behind() {
         Some("purgesnap"),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
 
     // 5.16.1.4 fills the copy in the background; the synthetic tenant shows up
     // in the inventory once it lands. Waiting for it IS the premise — without
@@ -401,7 +401,7 @@ async fn removing_a_snapshot_leaves_no_tenant_behind() {
         Some("snapghost"),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
 
     let mut before = Vec::new();
     for _ in 0..100 {

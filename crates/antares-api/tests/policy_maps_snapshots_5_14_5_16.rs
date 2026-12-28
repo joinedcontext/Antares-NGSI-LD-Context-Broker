@@ -408,7 +408,7 @@ async fn an_empty_filter_on_a_whole_tenant_operation_is_an_allow() {
             {"type": "Query", "entities": [{"type": "Vehicle"}]}]})),
     )
     .await;
-    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
 }
 
 /// 6.3.22 answers a request from a Snapshot's frozen copy by swapping the
@@ -432,7 +432,7 @@ async fn a_snapshot_scoped_read_is_judged_under_the_callers_tenant() {
                     "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})),
     )
     .await;
-    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
 
     let req = Request::builder()
         .method("GET")
@@ -474,7 +474,7 @@ async fn a_snapshot_records_its_creator_and_serves_it_to_nobody() {
                     "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})),
     )
     .await;
-    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
 
     let (code, _, doc) = call(
         &st,

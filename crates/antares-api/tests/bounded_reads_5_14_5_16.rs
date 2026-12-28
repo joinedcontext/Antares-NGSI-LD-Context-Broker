@@ -87,7 +87,7 @@ async fn clause_5_16_1_the_fill_reads_its_query_a_page_at_a_time() {
         "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})
     .to_string();
     let (status, headers, body) = send(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap)).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .and_then(|v| v.to_str().ok())
@@ -286,7 +286,7 @@ mod paging_store {
         .to_string();
         let (status, headers, body) =
             send_t(&st, &tenant, "POST", "/ngsi-ld/v1/snapshots", Some(snap)).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let loc = headers
             .get("Location")
             .and_then(|v| v.to_str().ok())

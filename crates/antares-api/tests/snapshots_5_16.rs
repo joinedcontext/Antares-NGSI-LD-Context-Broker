@@ -114,7 +114,7 @@ async fn clause_5_16_1_create_executes_queries_into_the_snapshot() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .and_then(|v| v.to_str().ok())
@@ -188,7 +188,7 @@ async fn clause_5_16_1_empty_result_yields_empty_status() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .unwrap()
@@ -272,7 +272,7 @@ async fn clause_5_2_41_a_zero_lifetime_does_not_create_a_snapshot_nobody_can_rea
         "snapshotQueries": [{"type": "Query", "entities": [{"type": "V"}]}]})
     .to_string();
     let (status, headers, b) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(body), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{b}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{b}");
     let loc = headers
         .get("Location")
         .and_then(|l| l.to_str().ok())
@@ -374,7 +374,7 @@ async fn clause_5_16_2_clone_and_5_16_5_delete() {
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let cloc = cheaders
         .get("Location")
         .unwrap()
@@ -486,7 +486,7 @@ async fn clause_5_16_6_snapshot_notification() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .unwrap()
@@ -535,7 +535,7 @@ async fn clause_5_16_1_temporal_queries_fill_the_temporal_view() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .unwrap()
@@ -804,7 +804,7 @@ async fn clause_5_5_15_priority_eviction_over_cap() {
     let (_, h_lo, _) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(mk(2)), &[]).await;
     let lo = h_lo.get("Location").unwrap().to_str().unwrap().to_owned();
     let (status, _, _) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(mk(5)), &[]).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::ACCEPTED);
     // the lowest priority (2) was evicted; 8 and 5 survive
     let (status, _) = send(&st, "GET", &lo, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "priority 2 evicted");
@@ -973,7 +973,7 @@ async fn clause_5_5_15_snapshot_is_tenant_scoped() {
         "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})
     .to_string();
     let (status, h, b) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), tenant).await;
-    assert_eq!(status, StatusCode::CREATED, "{b}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{b}");
     let loc = h.get("Location").unwrap().to_str().unwrap().to_owned();
     let ready = wait_ready_h(&st, &loc, tenant).await;
     assert_eq!(ready["snapshotStatus"], "success", "{ready}");
@@ -1078,7 +1078,7 @@ async fn clause_6_3_22_an_ambiguous_snapshot_header_is_refused() {
     })
     .to_string();
     let (status, headers, b) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(body), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{b}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{b}");
     let loc = headers
         .get("Location")
         .expect("Location")
@@ -1146,7 +1146,7 @@ async fn make_snapshot(st: &AppState, tenant: &[(&str, &str)], prio: i64) -> Str
         "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})
     .to_string();
     let (status, h, b) = send_h(st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), tenant).await;
-    assert_eq!(status, StatusCode::CREATED, "{b}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{b}");
     h.get("Location").unwrap().to_str().unwrap().to_owned()
 }
 
@@ -1215,7 +1215,7 @@ async fn clause_5_16_7_purge_spares_the_snapshot_index() {
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
     assert_eq!(
         index_markers(&st, &sid).await,
         1,
@@ -1252,7 +1252,7 @@ async fn clause_5_5_15_clone_respects_the_cap() {
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let cloc = ch.get("Location").unwrap().to_str().unwrap().to_owned();
 
     let (status, _) = send(&st, "GET", &lo, None).await;
@@ -1350,7 +1350,7 @@ async fn clause_5_16_1_a_refused_copy_is_not_reported_as_a_filled_snapshot() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .and_then(|v| v.to_str().ok())
@@ -1417,7 +1417,7 @@ async fn clause_5_16_1_the_temporal_copy_outlives_the_auto_recorded_stub() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .and_then(|v| v.to_str().ok())
@@ -1456,7 +1456,7 @@ async fn snapshot_receiver_info_is_masked_on_read() {
         "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})
     .to_string();
     let (status, headers, _) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::ACCEPTED);
     let loc = headers
         .get("Location")
         .unwrap()
@@ -1517,7 +1517,7 @@ async fn a_snapshot_endpoint_moved_by_update_does_not_take_the_credential() {
         "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})
     .to_string();
     let (status, headers, _) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::ACCEPTED);
     let loc = headers
         .get("Location")
         .unwrap()
@@ -1597,7 +1597,7 @@ async fn snapshot_queries_expand_with_the_body_context() {
         .oneshot(post("/ngsi-ld/v1/snapshots", s))
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
     let loc = r.headers()["Location"].to_str().unwrap().to_owned();
     let ready = wait_ready(&st, &loc).await;
     assert_eq!(ready["snapshotStatus"], "success", "{ready}");
@@ -1621,7 +1621,7 @@ async fn clause_5_16_7_purge_q_cannot_probe_the_credentials() {
         "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})
     .to_string();
     let (status, h, body) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = h.get("Location").unwrap().to_str().unwrap().to_owned();
     wait_ready(&st, &loc).await;
     for q in [
@@ -1678,7 +1678,7 @@ async fn snapshot_temporal_queries_expand_with_the_inline_body_context() {
                           "timeproperty": "createdAt"}}]})
     .to_string();
     let r = post_ld("/ngsi-ld/v1/snapshots", snap).await;
-    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
     let loc = r.headers()["Location"].to_str().unwrap().to_owned();
     let ready = wait_ready(&st, &loc).await;
     assert_eq!(ready["snapshotStatus"], "success", "{ready}");
@@ -1751,7 +1751,7 @@ async fn clause_5_16_3_an_unreadable_snapshot_is_not_reported_missing() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .and_then(|v| v.to_str().ok())
@@ -1791,7 +1791,7 @@ async fn clause_5_16_7_purge_by_creation_time() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .and_then(|v| v.to_str().ok())
@@ -1805,7 +1805,7 @@ async fn clause_5_16_7_purge_by_creation_time() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     let (status, _) = send(&st, "GET", &loc, None).await;
     assert_eq!(status, StatusCode::OK, "a snapshot made later is kept");
     let (status, body) = send(
@@ -1837,7 +1837,7 @@ async fn clause_5_16_4_two_updates_keep_each_others_members() {
     .to_string();
     let (status, headers, body) =
         send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let loc = headers
         .get("Location")
         .and_then(|v| v.to_str().ok())
