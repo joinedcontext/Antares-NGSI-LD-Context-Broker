@@ -9,7 +9,7 @@
 //! timestamps embedded (`createdAt`/`modifiedAt` at entity level and inside
 //! each attribute instance) — output layers strip them unless sysAttrs.
 
-use ::redb::{Database, Durability, ReadableDatabase, ReadableTableMetadata};
+use ::redb::{Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use antares_model::{NgsiError, TenantId};
 use antares_store::{context_row_owner, context_row_visible, filter, ChangeHook, Kind};
 
@@ -294,7 +294,7 @@ impl Store {
                 Kind::DeadLetter => &mut inner.dead_letters,
                 Kind::View => &mut inner.views,
             };
-            for row in ::redb::ReadableTable::iter(&table).map_err(|e| e.to_string())? {
+            for row in table.iter().map_err(|e| e.to_string())? {
                 let (k, v) = row.map_err(|e| e.to_string())?;
                 let (tenant, id) = split_key(k.value())
                     .ok_or_else(|| format!("undecodable key in table {kind:?}"))?;
@@ -313,7 +313,7 @@ impl Store {
             Err(e) => return Err(e.to_string()),
         };
         if let Some(t) = contexts {
-            for row in ::redb::ReadableTable::iter(&t).map_err(|e| e.to_string())? {
+            for row in t.iter().map_err(|e| e.to_string())? {
                 let (k, v) = row.map_err(|e| e.to_string())?;
                 let id = String::from_utf8(k.value().to_vec())
                     .map_err(|e| format!("undecodable context id: {e}"))?;

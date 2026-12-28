@@ -163,3 +163,7 @@ default-features = false
 # rustls-webpki's library is named `webpki` (src/tls.rs), which cargo-machete does not match.
 [package.metadata.cargo-machete]
 ignored = ["rustls-webpki"]
+
+# rustls 0.23.49 deprecates ClientConfig::builder(), which src/ calls as published.
+[lints.rust]
+deprecated = "allow"

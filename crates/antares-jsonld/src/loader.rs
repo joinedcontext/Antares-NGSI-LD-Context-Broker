@@ -455,6 +455,9 @@ impl reqwest::dns::Resolve for PolicyResolver {
 pub fn install_crypto_provider() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
+        // rustls deprecates ring for its missing post-quantum key exchange;
+        // the alternative is aws-lc-rs, whose C build stays out of the tree
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

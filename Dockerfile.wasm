@@ -9,7 +9,7 @@
 #   docker run --network host -e ANTARES_STORE=file \
 #     -e ANTARES_FILE=/data/antares.redb -v wasmdata:/data \
 #     antares-wasm-local 9090
-FROM node:26-slim@sha256:930557a230abacbc3f4fd9b8648abf8f4bee1e17cb72195dcdfb2f709bc85b33
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 WORKDIR /app
 COPY www/pkg ./pkg
 COPY www/node-shim.mjs ./node-shim.mjs
