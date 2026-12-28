@@ -169,15 +169,15 @@ pub fn conditions_match(sub: &Value, doc: &Value, ctx: &Context, lookup: EntityL
                 // nothing at all for one that does not; cache the coerced
                 // tree beside the parsed one if a deployment measures it.
                 let coerced;
-                let node: &antares_ql::QNode = match antares_ql::eval::expansion_list(
-                    sub_str(sub, "expandValues"),
-                    sub_str(sub, "jsonKeys"),
-                ) {
-                    None => &node,
-                    Some(list) => {
-                        coerced = antares_ql::eval::apply_expand_values(
+                let lists = (sub_str(sub, "expandValues"), sub_str(sub, "jsonKeys"));
+                let node: &antares_ql::QNode = match lists {
+                    (None, None) => &node,
+                    (expand, json) => {
+                        coerced = antares_ql::eval::apply_value_lists(
                             (*node).clone(),
-                            Some(&list),
+                            expand,
+                            json,
+                            None,
                             ctx,
                         );
                         &coerced

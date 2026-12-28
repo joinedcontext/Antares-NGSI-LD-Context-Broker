@@ -1019,6 +1019,10 @@ async fn a_first_write_waits_for_the_tenant_row_lock() {
 /// `{"@type": "DateTime", "@value": …}`. The pushdown decides `==` in the
 /// database, so a jsonpath that only addresses the member itself drops every
 /// row written the second way — rows the evaluator keeps.
+///
+/// A DateTime is compared as an instant (`eval::compare`), which no text
+/// comparison in SQL decides: the store answers undecided with every
+/// candidate, and the evaluator picks.
 #[tokio::test(flavor = "multi_thread")]
 async fn clause_4_9_a_typed_value_is_not_dropped_by_the_pushdown() {
     let url = require_db!();
@@ -1056,18 +1060,25 @@ async fn clause_4_9_a_typed_value_is_not_dropped_by_the_pushdown() {
         );
     }
 
-    // a macro, not a closure: the query is awaited and an async closure is
-    // not a stable language feature
-    macro_rules! q {
-        ($f:expr) => {
-            ids_of(&s.query(&t, $f).await.expect("query").rows)
-        };
+    let instant = antares_ql::parse_q("testedAt==2018-12-04T12:00:00Z").expect("parse");
+    let res = s
+        .query(
+            &t,
+            &antares_sql::store::pg::entity::EntityFilter {
+                q: Some(&instant),
+                expand: &ex,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("query");
+    assert!(!res.decided, "SQL claims to compare DateTimes as instants");
+    let kept = ids_of(&res.rows);
+    for id in ["urn:ngsi-ld:Vehicle:bare", "urn:ngsi-ld:Vehicle:typed"] {
+        assert!(kept.iter().any(|k| k == id), "{id} dropped from {kept:?}");
     }
+
     for (term, want) in [
-        (
-            "testedAt==2018-12-04T12:00:00Z",
-            vec!["urn:ngsi-ld:Vehicle:bare", "urn:ngsi-ld:Vehicle:typed"],
-        ),
         (
             "speed==60",
             vec!["urn:ngsi-ld:Vehicle:bare", "urn:ngsi-ld:Vehicle:typed"],
@@ -1084,7 +1095,9 @@ async fn clause_4_9_a_typed_value_is_not_dropped_by_the_pushdown() {
             expand: &ex,
             ..Default::default()
         };
-        assert_eq!(q!(&f), want, "{term}");
+        let res = s.query(&t, &f).await.expect("query");
+        assert!(res.decided, "{term}");
+        assert_eq!(ids_of(&res.rows), want, "{term}");
     }
 }
 

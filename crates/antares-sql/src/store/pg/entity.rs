@@ -332,14 +332,16 @@ const NAME_IRI: &str = "https://uri.etsi.org/ngsi-ld/default-context/name";
 /// has `name_key` equal to it or NULL (0020: NULL is each shape the key
 /// cannot hold), so `(name_key = $n OR name_key IS NULL)` narrows by a
 /// leakproof btree under RLS where the `@?` read the whole Tenant;
-/// the `@?` stays and decides. A NUL is no Postgres text: no narrowing.
+/// the `@?` stays and decides. A NUL is no Postgres text and a DateTime has
+/// several spellings: no narrowing.
 fn named<'q>(q: &'q QNode, expand: &dyn Fn(&str) -> String) -> Option<&'q str> {
     match q {
         QNode::Cmp {
             path,
             op: CmpOp::Eq,
-            value: QValue::Str(want),
+            value: value @ QValue::Str(want),
         } if path.links.is_empty()
+            && !antares_ql::sql::names_an_instant(value)
             && path.bracket.is_none()
             && !want.contains('\0')
             && matches!(path.path.as_slice(), [term] if expand(term) == NAME_IRI) =>

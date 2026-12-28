@@ -357,6 +357,23 @@ pub(crate) fn shown<'a>(
     }
 }
 
+/// `q` read with the request's `expandValues`, `jsonKeys` and
+/// `langProperties` (TS 104 175 7.2.3.2).
+pub(crate) fn value_lists(
+    q: antares_ql::QNode,
+    params: &HashMap<String, String>,
+    ctx: &Context,
+) -> antares_ql::QNode {
+    let list = |k: &str| params.get(k).map(String::as_str);
+    antares_ql::eval::apply_value_lists(
+        q,
+        list("expandValues"),
+        list("jsonKeys"),
+        list("langProperties"),
+        ctx,
+    )
+}
+
 /// The client's own `q` as the query path reads it (4.9 `expandValues`
 /// applied), from the request as sent.
 pub(crate) fn client_q(
@@ -365,17 +382,7 @@ pub(crate) fn client_q(
 ) -> Result<Option<antares_ql::QNode>, NgsiError> {
     params
         .get("q")
-        .map(|q| {
-            Ok(antares_ql::eval::apply_expand_values(
-                antares_ql::parse_q(q)?,
-                antares_ql::eval::expansion_list(
-                    params.get("expandValues").map(String::as_str),
-                    params.get("jsonKeys").map(String::as_str),
-                )
-                .as_deref(),
-                ctx,
-            ))
-        })
+        .map(|q| Ok(value_lists(antares_ql::parse_q(q)?, params, ctx)))
         .transpose()
 }
 
@@ -904,14 +911,6 @@ fn transform_instance(inst: &Value, r: &Repr) -> Value {
             out.insert(k.clone(), v.clone());
         }
     }
-    if r.concise {
-        // bare-value collapse: a Property with only `value` collapses
-        if out.len() == 1 {
-            if let Some(v) = out.get("value") {
-                return v.clone();
-            }
-        }
-    }
     Value::Object(out)
 }
 
@@ -1023,9 +1022,58 @@ pub fn compact_for(
     ctx: &antares_jsonld::Context,
 ) -> Value {
     if repr.key_values {
-        compact_entity_shallow(shaped, ctx)
-    } else {
-        compact_entity(shaped, ctx)
+        return compact_entity_shallow(shaped, ctx);
+    }
+    let mut out = compact_entity(shaped, ctx);
+    if let Some(entity) = out.as_object_mut().filter(|_| repr.concise) {
+        for (_, attr) in entity.iter_mut().filter(|(k, _)| !is_meta(k)) {
+            concise_attr(attr);
+        }
+    }
+    out
+}
+
+/// TS 104 175 5.3.2.3 Normalized-to-Concise Compaction of one compacted
+/// Attribute whose `type` is already gone. Run after compaction: a bare
+/// value is plain JSON, which compaction would read as instances. Each
+/// element of a multi-instance array keeps its object form, since a bare
+/// array element is no Attribute instance.
+fn concise_attr(attr: &mut Value) {
+    if let Value::Array(instances) = attr {
+        instances.iter_mut().for_each(concise_members);
+        return;
+    }
+    concise_members(attr);
+    let lone = attr
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("value"))
+        .filter(|v| match v {
+            Value::Object(_) => antares_jsonld::expand::validate_geojson("value", v).is_ok(),
+            Value::Array(_) => false,
+            _ => true,
+        })
+        .cloned();
+    if let Some(value) = lone {
+        *attr = value;
+    }
+}
+
+fn concise_members(inst: &mut Value) {
+    let Some(obj) = inst.as_object_mut() else {
+        return;
+    };
+    for (k, v) in obj.iter_mut() {
+        if matches!(k.as_str(), "objectList" | "previousObjectList") {
+            // the concise list is one of plain URIs (C.2.2.2)
+            for item in v.as_array_mut().into_iter().flatten() {
+                if let Some(uri) = item.get("object").cloned() {
+                    *item = uri;
+                }
+            }
+        } else if !antares_jsonld::RESERVED_MEMBERS.contains(&k.as_str()) {
+            concise_attr(v);
+        }
     }
 }
 
@@ -1073,6 +1121,8 @@ pub(crate) use crate::bounds::MAX_JOIN_LOOKUPS;
 /// left something out, which the caller reports as an NGSILD-Warning.
 struct JoinWalk {
     seen: std::collections::BTreeSet<String>,
+    /// The `containedBy` ids: the client holds these, so none is embedded.
+    held: std::collections::BTreeSet<String>,
     budget: usize,
     complete: bool,
     /// The request's headers when distributed operations are on: a target
@@ -1091,12 +1141,14 @@ impl JoinWalk {
     /// remainder to the next, so the ceiling bounds the request rather than
     /// each of its entities.
     fn rooted(root: Option<&str>, contained_by: &[String], budget: usize) -> Self {
-        let mut seen: std::collections::BTreeSet<String> = contained_by.iter().cloned().collect();
+        let held: std::collections::BTreeSet<String> = contained_by.iter().cloned().collect();
+        let mut seen = held.clone();
         if let Some(id) = root {
             seen.insert(id.to_owned());
         }
         JoinWalk {
             seen,
+            held,
             budget,
             complete: true,
             remote: None,
@@ -1418,6 +1470,9 @@ async fn lookup_joined(
     level: usize,
     walk: &mut JoinWalk,
 ) -> Option<(Value, bool, Option<std::collections::BTreeSet<String>>)> {
+    if walk.held.contains(id) {
+        return None;
+    }
     if walk.budget == 0 {
         walk.complete = false;
         return None;
@@ -2161,34 +2216,46 @@ mod clause_6_3_7 {
         );
     }
 
-    /// 4.5.4 concise: the type member is dropped and an instance left with a
-    /// lone value collapses to that bare value — sub-attributes included.
+    /// TS 104 175 5.3.2.3: the type member goes, and a lone `value` stands
+    /// for its Attribute when it is a primitive or a GeoJSON object.
     #[test]
-    fn concise_drops_type_and_collapses_bare_values() {
-        let out = apply(
-            &entity(),
-            &Repr {
-                concise: true,
-                ..Repr::default()
-            },
+    fn concise_collapses_primitives_and_geometries_only() {
+        let repr = Repr {
+            concise: true,
+            ..Repr::default()
+        };
+        let ctx = antares_jsonld::core_context();
+        let polygon = json!({"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]});
+        let shaped = apply(
+            &json!({
+                "https://example.org/n": [{"type": "Property", "value": 1}],
+                "https://example.org/unit": [{"type": "Property", "value": 1, "unitCode": "CEL",
+                    "https://example.org/accuracy": [{"type": "Property", "value": 0.5}]}],
+                "https://example.org/obj": [{"type": "Property", "value": {"a": 1}}],
+                "https://example.org/list": [{"type": "Property", "value": [1]}],
+                "https://example.org/geo": [{"type": "GeoProperty", "value": polygon.clone()}],
+                "https://example.org/multi": [
+                    {"type": "Property", "value": 1},
+                    {"type": "Property", "value": 2, "datasetId": "urn:d:1"}],
+                "https://example.org/links": [
+                    {"type": "ListRelationship", "objectList": ["urn:a:1", "urn:a:2"]}],
+            }),
+            &repr,
         );
-        let inst = &out["https://example.org/temperature"][0];
-        assert!(inst.get("type").is_none(), "concise keeps no type member");
         assert_eq!(
-            inst["https://example.org/accuracy"],
-            json!([0.5]),
-            "a value-only sub-attribute collapses to the bare value"
+            compact_for(&repr, &shaped, &ctx),
+            json!({
+                "https://example.org/n": 1,
+                "https://example.org/unit":
+                    {"value": 1, "unitCode": "CEL", "https://example.org/accuracy": 0.5},
+                "https://example.org/obj": {"value": {"a": 1}},
+                "https://example.org/list": {"value": [1]},
+                "https://example.org/geo": polygon,
+                "https://example.org/multi":
+                    [{"value": 1}, {"value": 2, "datasetId": "urn:d:1"}],
+                "https://example.org/links": {"objectList": ["urn:a:1", "urn:a:2"]},
+            })
         );
-        // an instance carrying more than value keeps the object form
-        let d = apply(
-            &json!({"https://example.org/a": [{"type": "Property", "value": 1, "unitCode": "CEL"}]}),
-            &Repr {
-                concise: true,
-                ..Repr::default()
-            },
-        );
-        assert_eq!(d["https://example.org/a"][0]["unitCode"], "CEL");
-        assert_eq!(d["https://example.org/a"][0]["value"], 1);
     }
 
     /// 4.5.4: with several instances the simplified form is a dataset map
