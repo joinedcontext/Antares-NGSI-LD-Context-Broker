@@ -1077,7 +1077,7 @@ pub async fn create_registration(
             }
             doc
         };
-        st.reg_changed(&tenant, &id, Some(&doc));
+        crate::state::mirrored(st.reg_changed(&tenant, &id, Some(&doc))).await;
         crate::notify::csource_fanout(&st, &tenant, None, Some(doc)).await;
         Ok::<_, ApiError>(created(
             format!("/ngsi-ld/v1/csourceRegistrations/{id}"),
@@ -1438,7 +1438,7 @@ pub async fn update_registration(
         // The 5.9.3.4 re-checks below read the registration set that the
         // mutate then writes — the pair is atomic or a concurrent write can
         // invalidate the checks between them.
-        let (before, res, after) = {
+        let (before, res, after, synced) = {
             let _serialized = registration_write_lock(&tenant).await;
             let before = take_live_registration(&st, &tenant, &id).await?;
             if let Some(prev) = before.as_ref().and_then(Value::as_object) {
@@ -1477,15 +1477,16 @@ pub async fn update_registration(
                 .await?;
             // read back and mirrored under the lock: a delete waits for it,
             // so the mirror never takes back a registration already deleted
-            let after = if matches!(res, Some(Ok(()))) {
+            let (after, synced) = if matches!(res, Some(Ok(()))) {
                 let after = st.store.get(&tenant, Kind::Registration, &id).await?;
-                st.reg_changed(&tenant, &id, after.as_ref());
-                after
+                let synced = st.reg_changed(&tenant, &id, after.as_ref());
+                (after, synced)
             } else {
-                None
+                (None, None)
             };
-            (before, res, after)
+            (before, res, after, synced)
         };
+        crate::state::mirrored(synced).await;
         match res {
             None => Err(NgsiError::ResourceNotFound(format!("registration {id} not found")).into()),
             Some(Err(e)) => Err(ApiError::from(e)),
@@ -1514,15 +1515,16 @@ pub async fn delete_registration(
         gate!(st, &tenant, &headers, "5.9.4", ids: &[&id]).await?;
         // the write lock every registration write holds, so an update's
         // read-back cannot put the deleted registration back in the mirror
-        let (before, deleted) = {
+        let (before, deleted, synced) = {
             let _serialized = registration_write_lock(&tenant).await;
             let before = take_live_registration(&st, &tenant, &id).await?;
             let deleted = st.store.delete(&tenant, Kind::Registration, &id).await?;
-            if deleted {
-                st.reg_changed(&tenant, &id, None);
-            }
-            (before, deleted)
+            let synced = deleted
+                .then(|| st.reg_changed(&tenant, &id, None))
+                .flatten();
+            (before, deleted, synced)
         };
+        crate::state::mirrored(synced).await;
         if deleted {
             crate::notify::csource_fanout(&st, &tenant, before, None).await;
             Ok(no_content(&tenant))

@@ -411,7 +411,7 @@ pub struct Shared {
                     antares_store::Kind,
                     &str,
                     Option<&serde_json::Value>,
-                ) -> Option<tokio::sync::oneshot::Receiver<()>>
+                ) -> MirrorSync
                 + Send
                 + Sync,
         >,
@@ -425,11 +425,16 @@ pub struct Shared {
     /// request as one unit. `None` until the local pipeline is wired.
     pub change_flush: Option<Arc<dyn Fn(Vec<crate::mirror::VersionedChange>) + Send + Sync>>,
     /// Called after every Registration CUD: bus=nats publishes the delta on
-    /// `ANTARES_REGISTRY`, bus=local applies it to `reg_mirror` in process.
-    /// `None` while no mirror is wired.
+    /// `ANTARES_REGISTRY` and answers a receiver that fires once the stream
+    /// holds it, bus=local applies it to `reg_mirror` in process and answers
+    /// `None`. `None` while no mirror is wired.
     #[allow(clippy::type_complexity)] // a boxed callback, named where it is installed
     pub reg_sync: Option<
-        Arc<dyn Fn(&antares_model::TenantId, &str, Option<&serde_json::Value>) + Send + Sync>,
+        Arc<
+            dyn Fn(&antares_model::TenantId, &str, Option<&serde_json::Value>) -> MirrorSync
+                + Send
+                + Sync,
+        >,
     >,
     /// The ONE per-process compiled registration mirror, delta-fed from
     /// `ANTARES_REGISTRY` (bus=nats) or by `reg_sync` (bus=local); expiry
@@ -1086,7 +1091,7 @@ impl AppState {
     /// a Context Source Registration Subscription only wakes the interval
     /// sweep (5.11.7) — it is matched against registrations, not entities.
     ///
-    /// On the bus the write waits, up to [`SUB_SYNC_WAIT`], for the mirror
+    /// On the bus the write waits, up to [`MIRROR_SYNC_WAIT`], for the mirror
     /// bucket to hold the row: answered first, a Subscription could reach
     /// the matcher pods after a change the client wrote right after the 201,
     /// and that change then notified nobody. A bus that does not answer in
@@ -1099,13 +1104,7 @@ impl AppState {
         doc: Option<&serde_json::Value>,
     ) {
         let Some(h) = &self.sub_sync else { return };
-        let synced = h(tenant, kind, id, doc);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(synced) = synced {
-            let _ = tokio::time::timeout(SUB_SYNC_WAIT, synced).await;
-        }
-        #[cfg(target_arch = "wasm32")]
-        drop(synced);
+        mirrored(h(tenant, kind, id, doc)).await;
     }
 
     /// 5.2.34: stamp the per-registration cooldown locally AND on the other
@@ -1126,16 +1125,18 @@ impl AppState {
         }
     }
 
-    /// Fire the registration-delta hook (no-op in local mode).
+    /// Fire the registration-delta hook. The write awaits the answer with
+    /// [`mirrored`] before it responds, outside the registration write lock:
+    /// answered first, the client's next request could reach an api pod that
+    /// did not know the registration, and a Retrieve Entity was then a 404
+    /// where the single source should have been asked.
     pub(crate) fn reg_changed(
         &self,
         tenant: &antares_model::TenantId,
         id: &str,
         doc: Option<&serde_json::Value>,
-    ) {
-        if let Some(h) = &self.reg_sync {
-            h(tenant, id, doc);
-        }
+    ) -> MirrorSync {
+        self.reg_sync.as_ref().and_then(|h| h(tenant, id, doc))
     }
 }
 
@@ -1651,14 +1652,29 @@ mod clone_cost {
     }
 }
 
-/// How long a Subscription write waits for the bus mirror to hold it
-/// ([`AppState::sub_changed`]). A put answers in milliseconds; the bound only
-/// matters while the bus is unreachable.
+/// What a mirror sync hook answers: a receiver that fires once the bus holds
+/// the row, `None` when there is nothing to wait for.
+pub type MirrorSync = Option<tokio::sync::oneshot::Receiver<()>>;
+
+/// How long a Subscription or Registration write waits for the bus to hold it
+/// ([`mirrored`]). A put answers in milliseconds; the bound only matters while
+/// the bus is unreachable.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const SUB_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const MIRROR_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Wait, up to [`MIRROR_SYNC_WAIT`], for a sync hook's row to reach the bus.
+/// A sync that gave up ends the wait; one that is late goes on by itself.
+pub(crate) async fn mirrored(synced: MirrorSync) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(synced) = synced {
+        let _ = tokio::time::timeout(MIRROR_SYNC_WAIT, synced).await;
+    }
+    #[cfg(target_arch = "wasm32")]
+    drop(synced);
+}
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod sub_sync_wait {
+mod mirror_sync_wait {
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -1693,8 +1709,65 @@ mod sub_sync_wait {
         st.sub_changed(&tenant, antares_store::Kind::Subscription, "urn:x:1", None)
             .await;
         assert!(
-            t.elapsed() < SUB_SYNC_WAIT,
+            t.elapsed() < MIRROR_SYNC_WAIT,
             "a sync that gave up held the write for the whole bound"
         );
+    }
+
+    /// The same for a Registration: create, update and delete each answer
+    /// once the bus holds the change, so the client's next request finds
+    /// every api pod told of it.
+    #[tokio::test]
+    async fn a_registration_write_waits_for_the_bus_to_hold_it() {
+        use tower::ServiceExt;
+        let mut st = AppState::new("antares".into());
+        st.reg_sync = Some(Arc::new(|_, _, _| {
+            let (landed, synced) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = landed.send(());
+            });
+            Some(synced)
+        }));
+        let reg = serde_json::json!({
+            "id": "urn:ngsi-ld:ContextSourceRegistration:wait",
+            "type": "ContextSourceRegistration",
+            "information": [{"entities": [{"type": "Vehicle"}]}],
+            "endpoint": "http://csr.example.test"
+        });
+        let one = "/ngsi-ld/v1/csourceRegistrations/urn:ngsi-ld:ContextSourceRegistration:wait";
+        for (method, uri, body, status) in [
+            (
+                "POST",
+                "/ngsi-ld/v1/csourceRegistrations",
+                reg.to_string(),
+                201,
+            ),
+            (
+                "PATCH",
+                one,
+                r#"{"endpoint":"http://b.example.test"}"#.into(),
+                204,
+            ),
+            ("DELETE", one, String::new(), 204),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Content-Type", "application/json")
+                .header("Content-Length", body.len())
+                .body(axum::body::Body::from(body))
+                .expect("request");
+            let t = Instant::now();
+            let res = crate::router(st.clone())
+                .oneshot(req)
+                .await
+                .expect("response");
+            assert_eq!(res.status().as_u16(), status, "{method}");
+            assert!(
+                t.elapsed() >= Duration::from_millis(300),
+                "{method} answered before the bus held the change"
+            );
+        }
     }
 }

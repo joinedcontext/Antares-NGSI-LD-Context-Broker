@@ -250,6 +250,7 @@ pub(crate) async fn wire_matcher(state: &mut AppState) {
             state.reg_mirror = Some(regs.clone());
             state.reg_sync = Some(Arc::new(move |tenant: &TenantId, id: &str, doc| {
                 regs.apply(tenant.as_str(), id, doc.cloned());
+                None
             }));
         }
         Err(e) => tracing::error!(
