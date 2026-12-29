@@ -6,6 +6,7 @@
 // `postgres` feature; without it the file builds to nothing.
 #![cfg(feature = "postgres")]
 
+use antares_model::datetime::DateTimeExt;
 use antares_model::TenantId;
 use antares_sql::store::pg;
 use antares_sql::store::pg::entity::PgEntityStore;
@@ -1705,7 +1706,7 @@ async fn a_slice_of_a_tenant_past_the_ceiling_is_served() {
 }
 
 fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    time::OffsetDateTime::now_utc().to_utc_millis()
 }
 
 /// 4.22 by one instant: the listing statement judges the Entities at the

@@ -35,6 +35,9 @@ axum = { version = "0.8", default-features = false, features = [
 # it to crypto.getRandomValues via wasm-bindgen (feature unification applies
 # it to every uuid user in this build).
 uuid = { workspace = true, features = ["js"] }
+# std's clock panics on this target: the feature reads Date.now() instead, for
+# every `now_utc()` in this build.
+time = { workspace = true, features = ["wasm-bindgen"] }
 # redb over the OPFS StorageBackend (src/opfs.rs)
 redb = { workspace = true }
 wasm-bindgen = { workspace = true }

@@ -29,6 +29,7 @@
 #![deny(missing_docs)]
 
 use antares_jsonld::Context;
+use antares_model::datetime::DateTimeExt;
 use antares_model::dt_key;
 use antares_ql::eval::EntityLookup;
 use antares_ql::geo::GeoQuery;
@@ -40,7 +41,7 @@ fn sub_str<'a>(sub: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    time::OffsetDateTime::now_utc().to_utc_millis()
 }
 
 /// Every predicate at once: active, entities selector (5.2.33) or, without
@@ -227,11 +228,11 @@ pub fn throttled(sub: &Value) -> bool {
     else {
         return false;
     };
-    chrono::DateTime::parse_from_rfc3339(last).is_ok_and(|t| {
-        chrono::Utc::now()
-            .signed_duration_since(t.with_timezone(&chrono::Utc))
-            .num_milliseconds()
-            < (secs * 1000.0) as i64
+    antares_model::datetime::parse(last).is_some_and(|t| {
+        time::OffsetDateTime::now_utc()
+            .since(t)
+            .whole_milliseconds()
+            < (secs * 1000.0) as i128
     })
 }
 
@@ -401,8 +402,7 @@ mod tests {
             "an old lastNotification is outside the window"
         );
         // the window is in seconds: 10 s ago is inside 60 s and outside 5 s
-        let ago = (chrono::Utc::now() - chrono::Duration::seconds(10))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ago = (time::OffsetDateTime::now_utc() - time::Duration::seconds(10)).to_utc_millis();
         s["notification"]["lastNotification"] = json!(ago);
         s["throttling"] = json!(60);
         assert!(throttled(&s), "10 s ago, 60 s window");

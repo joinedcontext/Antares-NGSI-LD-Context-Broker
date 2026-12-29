@@ -6,6 +6,7 @@
 // `postgres` feature; without it the file builds to nothing.
 #![cfg(feature = "postgres")]
 
+use antares_model::datetime::DateTimeExt;
 use antares_model::TenantId;
 use antares_sql::store::pg;
 use antares_sql::store::pg::temporal::PgTemporalStore;
@@ -1246,8 +1247,7 @@ async fn bounded_probes_record_what_the_unbounded_ones_did() {
     let name = "https://uri.etsi.org/ngsi-ld/default-context/name";
     // minutes ago; 50400 is five weeks
     let at = |minutes: i64| {
-        (chrono::Utc::now() - chrono::Duration::minutes(minutes))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes)).to_utc_millis()
     };
     let shell =
         json!({"id": id, "type": "Vehicle", "createdAt": at(60000), "modifiedAt": at(60000)});
@@ -1496,8 +1496,8 @@ async fn a_value_that_returns_within_one_append_is_recorded() {
     let t = TenantId::new("pgtempreturn").expect("tenant");
     pg::ensure_tenant(&pool, &t).await.expect("tenant row");
     let name = "https://uri.etsi.org/ngsi-ld/default-context/name";
-    let base = chrono::Utc::now() - chrono::Duration::minutes(30);
-    let cut = base - chrono::Duration::days(1);
+    let base = time::OffsetDateTime::now_utc() - time::Duration::minutes(30);
+    let cut = base - time::Duration::days(1);
     for (shape, s) in [
         ("text", PgTemporalStore::with_cutover(pool.clone(), None)),
         (
@@ -1508,9 +1508,7 @@ async fn a_value_that_returns_within_one_append_is_recorded() {
         let id = format!("urn:ngsi-ld:Vehicle:return-{shape}");
         let _ = s.delete(&t, &id).await;
         ensure_entity(&pool, &t, &id).await;
-        let at = |m: i64| {
-            (base + chrono::Duration::minutes(m)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        };
+        let at = |m: i64| (base + time::Duration::minutes(m)).to_utc_millis();
         let shell = json!({"id": id, "type": "Vehicle", "createdAt": at(0), "modifiedAt": at(0)});
         let batch = |vals: &[(&str, i64)]| {
             json!({name: vals.iter().map(|(v, m)| json!({"type": "Property", "value": v,
@@ -1691,8 +1689,8 @@ async fn the_history_reap_finds_expired_rows_by_their_column() {
     let attr = "https://uri.etsi.org/ngsi-ld/default-context/speed";
     // observed this hour: the week's partition or chunk exists and a
     // timescale chunk this young is not compressed
-    let now = chrono::Utc::now();
-    let at = |m: i64| (now - chrono::Duration::minutes(m)).to_rfc3339();
+    let now = time::OffsetDateTime::now_utc();
+    let at = |m: i64| (now - time::Duration::minutes(m)).to_utc_millis();
     let inst = |id: &str, value: i64, m: i64, expires: Option<&str>| {
         let mut i = json!({"type": "Property", "value": value, "observedAt": at(m),
                            "instanceId": format!("urn:ngsi-ld:Instance:{id}")});
@@ -1711,7 +1709,7 @@ async fn the_history_reap_finds_expired_rows_by_their_column() {
     ]);
     // tenant a in the text shape, b in the keyed one (attr_rows)
     let text = PgTemporalStore::new(pool.clone());
-    let keyed = PgTemporalStore::with_cutover(pool.clone(), Some(chrono::DateTime::UNIX_EPOCH));
+    let keyed = PgTemporalStore::with_cutover(pool.clone(), Some(time::OffsetDateTime::UNIX_EPOCH));
     for (t, s) in [(ta, &text), (tb, &keyed)] {
         let t = TenantId::new(t).expect("tenant");
         pg::ensure_tenant(&pool, &t).await.expect("tenant row");

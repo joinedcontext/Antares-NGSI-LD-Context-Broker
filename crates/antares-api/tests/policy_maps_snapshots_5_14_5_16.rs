@@ -30,6 +30,7 @@ use antares_api::policy::{
     Decision, DecisionFuture, Filter, NotifyDecision, Operation, PolicyEngine, Subject,
 };
 use antares_api::AppState;
+use antares_model::datetime::DateTimeExt;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
@@ -269,9 +270,7 @@ async fn another_component_may_still_extend_a_map_it_did_not_build() {
     seed(&st).await;
     let mine = build_map(&st, "alice").await;
     // past the default lifetime the map was built with: an extension
-    let later = (chrono::Utc::now() + chrono::Duration::seconds(7200))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
+    let later = (time::OffsetDateTime::now_utc() + time::Duration::seconds(7200)).to_utc_millis();
 
     let (code, _, body) = call(
         &st,

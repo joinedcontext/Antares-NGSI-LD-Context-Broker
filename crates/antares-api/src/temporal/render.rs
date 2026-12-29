@@ -822,8 +822,7 @@ fn parse_aggr_methods(m: &str) -> Result<Vec<String>, NgsiError> {
 }
 
 /// 4.11: the value space ends where duration arithmetic does —
-/// beyond ~100 years chrono::Duration::seconds is out of bounds
-/// (a panic, i.e. a remote 500), so such periods are rejected.
+/// a period beyond ~100 years is rejected.
 /// Both components are bounded at ~100 years, the months in their own
 /// unit since a month is not a fixed number of seconds.
 fn checked_aggr_period(d: &str) -> Result<AggrPeriod, NgsiError> {

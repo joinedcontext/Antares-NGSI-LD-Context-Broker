@@ -2,6 +2,7 @@
 //! Shared application state.
 
 use antares_jsonld::Loader;
+use antares_model::datetime::DateTimeExt;
 #[cfg(feature = "test-kit")]
 use antares_sql::store::{any::AnyStore, Store};
 use antares_store::{CurrentStateDriver, TemporalDriver};
@@ -1206,7 +1207,7 @@ async fn hosted_row_id(
 
 /// Server-managed timestamp, ISO 8601 UTC with milliseconds.
 pub fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    time::OffsetDateTime::now_utc().to_utc_millis()
 }
 
 #[cfg(test)]

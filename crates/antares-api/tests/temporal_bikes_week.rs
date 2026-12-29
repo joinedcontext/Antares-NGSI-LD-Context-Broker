@@ -11,16 +11,17 @@
 //! Entity's whole history on each append.
 
 use antares_api::{AppState, OnChange, RecordMode, Recording};
+use antares_model::datetime::DateTimeExt;
 use antares_sql::store::any::AnyStore;
 use antares_sql::store::Store;
 use antares_store::TemporalDriver;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use chrono::{DateTime, Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 
 const CORE: &str = "https://uri.etsi.org/ngsi-ld/default-context/";
@@ -29,16 +30,16 @@ const WRITES: usize = 6336;
 const STEP_SECS: i64 = 86;
 const NUMBERS: [&str; 3] = ["availableBikeNumber", "freeSlotNumber", "totalSlotNumber"];
 
-fn start() -> DateTime<Utc> {
-    "2026-10-11T00:00:00Z".parse().expect("an instant")
+fn start() -> OffsetDateTime {
+    antares_model::datetime::parse("2026-10-11T00:00:00Z").expect("an instant")
 }
 
-fn at(i: usize) -> DateTime<Utc> {
+fn at(i: usize) -> OffsetDateTime {
     start() + Duration::seconds(STEP_SECS * i as i64)
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+fn stamp(t: OffsetDateTime) -> String {
+    t.to_utc_millis().replace(".000Z", "Z")
 }
 
 /// `changes` distinct write indices (never the first) from a fixed LCG, so
@@ -160,7 +161,7 @@ async fn replayed(recording: Option<Recording>) -> (Router, u64) {
 }
 
 /// The value `attr` held just before `t`, as the temporal API answers it.
-async fn held_before(app: &Router, attr: &str, t: DateTime<Utc>) -> Value {
+async fn held_before(app: &Router, attr: &str, t: OffsetDateTime) -> Value {
     let path = format!(
         "/ngsi-ld/v1/temporal/entities/{ID}?attrs={attr}&timerel=before&timeAt={}&lastN=1",
         stamp(t)
@@ -212,7 +213,7 @@ fn weighted_truth(column: usize) -> Vec<(String, f64)> {
         for (i, v) in values.iter().enumerate() {
             let (from, to) = (at(i).max(bucket), at(i + 1).min(next));
             if to > from {
-                let secs = (to - from).num_seconds() as f64;
+                let secs = (to - from).whole_seconds() as f64;
                 sum += v * secs;
                 span += secs;
             }
@@ -224,7 +225,7 @@ fn weighted_truth(column: usize) -> Vec<(String, f64)> {
 }
 
 /// The value `column` held just before `t`: the last write before it.
-fn held_truth(column: usize, t: DateTime<Utc>) -> Value {
+fn held_truth(column: usize, t: OffsetDateTime) -> Value {
     let week = week();
     let last = (0..WRITES)
         .rev()

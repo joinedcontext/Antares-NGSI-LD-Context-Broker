@@ -2,6 +2,7 @@
 //! Unit tests of the temporal API, by clause.
 
 use super::*;
+use antares_model::datetime::DateTimeExt;
 
 #[cfg(test)]
 mod clause_4_11 {
@@ -251,11 +252,10 @@ mod clause_6_3_10 {
 
     /// 5-minute readings: the i-th instant from 2026-10-12T00:00Z on.
     fn five_minute(i: usize) -> String {
-        let t0 = chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z").expect("instant");
-        (t0 + chrono::Duration::minutes(5 * i as i64))
-            .to_utc()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
+        let t0 = antares_model::datetime::parse("2026-10-12T00:00:00Z").expect("instant");
+        (t0 + time::Duration::minutes(5 * i as i64))
+            .to_utc_millis()
+            .replace(".000Z", "Z")
     }
 
     fn windowed_at(n: usize) -> Windowed {
@@ -1239,8 +1239,8 @@ mod t4794_held_values_and_scopes {
     use super::{aggregate_bucket, scope_match_intervals, time_weighted_avg, AggrClass};
     use serde_json::{json, Value};
 
-    fn at(s: &str) -> chrono::DateTime<chrono::FixedOffset> {
-        chrono::DateTime::parse_from_rfc3339(s).expect("instant")
+    fn at(s: &str) -> time::OffsetDateTime {
+        antares_model::datetime::parse(s).expect("instant")
     }
 
     /// an onChange value weighs by the time it held, the

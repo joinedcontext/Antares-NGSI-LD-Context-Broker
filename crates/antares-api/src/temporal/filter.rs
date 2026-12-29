@@ -29,9 +29,9 @@ pub(super) fn cap_keeps_shown(
 ) -> bool {
     // an `Ago` bound resolved an hour late: the rules resolve theirs after
     // the store answered, by then a little later than now
-    let late = chrono::Utc::now()
-        .checked_add_signed(chrono::Duration::hours(1))
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+    let late = time::OffsetDateTime::now_utc()
+        .checked_add(time::Duration::hours(1))
+        .unwrap_or(antares_model::datetime::MAX);
     rules.is_none_or(|r| {
         !replays_state(Some(r))
             && r.rules.iter().all(|rule| {
@@ -70,9 +70,9 @@ pub(super) fn page_attrs(
 ) -> Option<Option<Vec<String>>> {
     let first = rules.rules.first()?;
     let start = range_start(tq);
-    let late = chrono::Utc::now()
-        .checked_add_signed(chrono::Duration::hours(1))
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+    let late = time::OffsetDateTime::now_utc()
+        .checked_add(time::Duration::hours(1))
+        .unwrap_or(antares_model::datetime::MAX);
     let windows_hold = first.temporal.is_empty()
         || (tq.is_none_or(|t| t.timeproperty == "observedAt")
             && start.is_some_and(|s| {
@@ -164,7 +164,7 @@ pub(crate) fn rules_per_instance(doc: &Value, rules: &crate::policy::Filter) -> 
         .collect();
     // an unconditioned rule over every Attribute keeps every instance
     let every = typed.iter().any(|r| !per_instance(r) && r.every_attribute);
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let Some(obj) = doc.as_object() else {
         return Some(doc.clone());
     };

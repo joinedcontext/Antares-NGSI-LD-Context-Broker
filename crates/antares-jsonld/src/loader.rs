@@ -7,6 +7,7 @@ use crate::pinned::{
     check_depth, check_url_count, core_context, is_pinned, merge_context_value,
     merge_document_object, pinned, CORE_CONTEXT, MAX_CONTEXT_BYTES,
 };
+use antares_model::datetime::DateTimeExt;
 use antares_model::{NgsiError, TenantId};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -734,10 +735,9 @@ fn ttl_from_headers(
         let Some(when) = http_date(exp) else {
             return Some(std::time::Duration::ZERO);
         };
-        let delta = when.signed_duration_since(chrono::Utc::now());
+        let delta = when.since(time::OffsetDateTime::now_utc());
         return Some(
-            delta
-                .to_std()
+            std::time::Duration::try_from(delta)
                 .unwrap_or(std::time::Duration::ZERO)
                 .min(MAX_CONTEXT_TTL),
         );
@@ -747,16 +747,37 @@ fn ttl_from_headers(
 
 /// An HTTP-date (RFC 7231 7.1.1.1): the IMF-fixdate, and the two obsolete
 /// formats a recipient "MUST accept", RFC 850 and asctime, all in GMT.
-fn http_date(v: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+fn http_date(v: &str) -> Option<time::OffsetDateTime> {
     let v = v.trim();
-    if let Ok(d) = chrono::DateTime::parse_from_rfc2822(v) {
-        return Some(d.with_timezone(&chrono::Utc));
+    let rfc2822 = &time::format_description::well_known::Rfc2822;
+    if let Ok(d) = time::OffsetDateTime::parse(v, rfc2822) {
+        return Some(d);
     }
-    ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
-        .iter()
-        .find_map(|f| chrono::NaiveDateTime::parse_from_str(v, f).ok())
-        .map(|d| d.and_utc())
+    let parts: Vec<&str> = v
+        .split([' ', ',', '-', ':'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    let (day, month, year, h, m, s) = match *parts.as_slice() {
+        [_, d, mon, y, h, m, s, "GMT"] if y.len() == 2 => {
+            // a two-digit year is one of 1970 to 2069
+            let y = y.parse::<i32>().ok()?;
+            let century = if y < 70 { 2000 } else { 1900 };
+            (d, mon, y.checked_add(century)?, h, m, s)
+        }
+        [_, mon, d, h, m, s, y] => (d, mon, y.parse().ok()?, h, m, s),
+        _ => return None,
+    };
+    let month = MONTHS.iter().position(|n| *n == month)?;
+    let month = u8::try_from(month.checked_add(1)?).ok()?;
+    let month = time::Month::try_from(month).ok()?;
+    let date = time::Date::from_calendar_date(year, month, day.parse().ok()?).ok()?;
+    let at = date.with_hms(h.parse().ok()?, m.parse().ok()?, s.parse().ok()?);
+    Some(at.ok()?.assume_utc())
 }
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// Cap on usage-registry entries (client-supplied URLs); past it, adding a
 /// new URL evicts the least recently used entry.
@@ -1072,7 +1093,7 @@ impl Loader {
     }
 
     fn now() -> String {
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        time::OffsetDateTime::now_utc().to_utc_millis()
     }
 
     /// Bump usage stats (numberOfHits / lastUsage, 5.13.3.5) for one URL —
@@ -1712,6 +1733,29 @@ mod tests {
                 Ok(0) | Err(_) => return,
                 Ok(n) => head.extend_from_slice(&chunk[..n]),
             }
+        }
+    }
+
+    /// RFC 7231 7.1.1.1: "A recipient that parses a timestamp value in an
+    /// HTTP header field MUST accept all three HTTP-date formats."
+    #[test]
+    fn http_date_reads_all_three_formats() {
+        let want = time::OffsetDateTime::from_unix_timestamp(784_111_777).ok();
+        for v in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(super::http_date(v), want, "{v}");
+        }
+        for v in [
+            "0",
+            "-1",
+            "",
+            "Sunday, 31-Feb-94 08:49:37 GMT",
+            "Sun Nov 6 25:49:37 1994",
+        ] {
+            assert_eq!(super::http_date(v), None, "{v:?}");
         }
     }
 

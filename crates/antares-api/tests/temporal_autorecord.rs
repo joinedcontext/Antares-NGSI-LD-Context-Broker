@@ -454,7 +454,7 @@ async fn aggregated_temporal_representation() {
 
 /// 4.11: aggrPeriodDuration is an ISO 8601 duration; a magnitude far beyond
 /// any representable time range violates the parameter's value space and
-/// answers 400 BadRequestData — it must never reach chrono duration
+/// answers 400 BadRequestData — it must never reach duration
 /// arithmetic, which panics (a remote 500) on such values.
 #[tokio::test(flavor = "multi_thread")]
 async fn absurd_aggr_period_duration_is_400_not_a_panic() {

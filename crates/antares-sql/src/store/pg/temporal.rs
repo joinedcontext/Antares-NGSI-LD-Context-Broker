@@ -15,6 +15,7 @@ use antares_model::TenantId;
 use serde_json::Value;
 use sqlx::postgres::PgPool;
 use sqlx::Row;
+use time::format_description::well_known::Rfc3339;
 
 pub struct PgTemporalStore {
     pool: PgPool,
@@ -32,7 +33,7 @@ struct Keys {
     /// pod that started before a rolling deploy's migration sees it unset, so
     /// an unset value is read again on every write until it is set.
     /// A test store pins it with `PgTemporalStore::with_cutover`.
-    cutover: tokio::sync::OnceCell<Option<chrono::DateTime<chrono::Utc>>>,
+    cutover: tokio::sync::OnceCell<Option<time::OffsetDateTime>>,
     /// (Tenant, IRI) pairs a committed `iri_ids` row holds. A write sends the
     /// dictionary insert only for an IRI missing here, so a warm process
     /// sends no extra statement. An IRI this process inserted is added only
@@ -100,16 +101,15 @@ impl Keys {
     async fn cutover(
         &self,
         tx: &mut sqlx::PgConnection,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> {
+    ) -> Result<Option<time::OffsetDateTime>, sqlx::Error> {
         if let Some(at) = self.cutover.get() {
             return Ok(*at);
         }
-        let at = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
-            "SELECT at FROM history_cutover",
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map(Option::flatten)?;
+        let at =
+            sqlx::query_scalar::<_, Option<time::OffsetDateTime>>("SELECT at FROM history_cutover")
+                .fetch_optional(&mut *tx)
+                .await
+                .map(Option::flatten)?;
         if at.is_some() {
             // a racing writer may have set it first: both read the same row
             let _ = self.cutover.set(at);
@@ -291,11 +291,11 @@ fn decompose(doc: &Value) -> Vec<Value> {
                     "modified_at": ts("modifiedAt").unwrap_or(observed),
                     "deleted_at": ts("deletedAt"),
                     // 4.22: the reap's index key (migration 0030); a stamp
-                    // chrono cannot read stays NULL there, and the daily
+                    // the parser cannot read stays NULL there, and the daily
                     // scan of `data` reaps it
                     "expires_at": ts("expiresAt")
-                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
-                        .map(|t| t.to_rfc3339()),
+                        .and_then(|t| antares_model::datetime::parse(&t))
+                        .and_then(|t| t.format(&Rfc3339).ok()),
                     "data": data,
                     "provenance": provenance,
                 }));
@@ -464,17 +464,14 @@ const NEWEST_REPEATS: &str = "COALESCE((
 /// that matches a row by its `observed_at`. The equality reaches
 /// the partition key only through a join, so a generic plan reads every
 /// weekly partition of the Entity; a bound parameter prunes them to the weeks
-/// the batch writes before the statement runs. A stamp chrono cannot read
+/// the batch writes before the statement runs. A stamp the parser cannot read
 /// leaves the range open, as the cast in the statement judges it.
 fn observed_range(rows: &[Value]) -> (String, String) {
-    let mut range: Option<(
-        chrono::DateTime<chrono::FixedOffset>,
-        chrono::DateTime<chrono::FixedOffset>,
-    )> = None;
+    let mut range: Option<(time::OffsetDateTime, time::OffsetDateTime)> = None;
     for r in rows {
         let Some(t) = r["observed_at"]
             .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(antares_model::datetime::parse)
         else {
             return ("-infinity".into(), "infinity".into());
         };
@@ -483,10 +480,9 @@ fn observed_range(rows: &[Value]) -> (String, String) {
             Some((lo, hi)) => (lo.min(t), hi.max(t)),
         });
     }
-    match range {
-        Some((lo, hi)) => (lo.to_rfc3339(), hi.to_rfc3339()),
-        None => ("-infinity".into(), "infinity".into()),
-    }
+    range
+        .and_then(|(lo, hi)| Some((lo.format(&Rfc3339).ok()?, hi.format(&Rfc3339).ok()?)))
+        .unwrap_or_else(|| ("-infinity".into(), "infinity".into()))
 }
 
 /// The rows of one append that are new observations: of rows with an
@@ -600,7 +596,7 @@ async fn insert_rows(
         .iter()
         .filter(|r| !utc_observed(&r["data"]))
         .filter_map(|r| r["observed_at"].as_str())
-        .filter_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .filter_map(antares_model::datetime::parse)
         .max();
     let (keyed, text): (Vec<Value>, Vec<Value>) = if short {
         (rows, Vec::new())
@@ -665,20 +661,19 @@ fn utc_observed(data: &Value) -> bool {
         // spelling of the separator orders with the rest
         .filter(|t| t.ends_with('Z') && t.as_bytes().get(10) == Some(&b'T'))
         .is_some_and(|t| {
-            chrono::DateTime::parse_from_rfc3339(&antares_store::filter::canonical_datetime(t))
-                .is_ok()
+            antares_model::datetime::parse(&antares_store::filter::canonical_datetime(t)).is_some()
         })
 }
 
-/// Whether row `r` is observed at or after `cutover`. A stamp chrono cannot
+/// Whether row `r` is observed at or after `cutover`. A stamp the parser cannot
 /// read stays in the text shape, where its cast judges it as before.
-fn is_keyed(r: &Value, cutover: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+fn is_keyed(r: &Value, cutover: Option<time::OffsetDateTime>) -> bool {
     let Some(cut) = cutover else {
         return false;
     };
     r["observed_at"]
         .as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(antares_model::datetime::parse)
         .is_some_and(|t| t >= cut)
 }
 
@@ -1299,7 +1294,7 @@ impl PgTemporalStore {
     /// A store that routes by `cutover` instead of `history_cutover`, so a
     /// test sets its own cut-over without moving every other test's rows.
     #[cfg(any(test, feature = "test-kit"))]
-    pub fn with_cutover(pool: PgPool, cutover: Option<chrono::DateTime<chrono::Utc>>) -> Self {
+    pub fn with_cutover(pool: PgPool, cutover: Option<time::OffsetDateTime>) -> Self {
         let mut s = Self::new(pool);
         s.keys.cutover = tokio::sync::OnceCell::new_with(Some(cutover));
         s
@@ -2267,9 +2262,7 @@ mod tests {
     /// unreadable stamp and no cut-over stay in the text shape.
     #[test]
     fn is_keyed_routes_by_observed_at_against_the_cut_over() {
-        let cut = chrono::DateTime::parse_from_rfc3339("2026-10-26T00:00:00Z")
-            .ok()
-            .map(|t| t.to_utc());
+        let cut = antares_model::datetime::parse("2026-10-26T00:00:00Z");
         let row = |at: &str| serde_json::json!({"observed_at": at});
         let got = [
             is_keyed(&row("2026-10-26T00:00:00Z"), cut),

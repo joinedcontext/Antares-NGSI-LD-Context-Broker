@@ -16,7 +16,7 @@ categories = ["parser-implementations", "encoding"]
 [dependencies]
 antares-model = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 uuid = { workspace = true, optional = true }
 
 [features]

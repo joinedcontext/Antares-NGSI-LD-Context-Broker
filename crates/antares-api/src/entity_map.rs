@@ -8,6 +8,7 @@
 
 use crate::negotiate::*;
 use crate::state::AppState;
+use antares_model::datetime::DateTimeExt;
 use antares_model::{NgsiError, TenantId};
 use antares_store::CurrentStateDriverExt;
 use antares_store::Kind;
@@ -29,10 +30,8 @@ pub(crate) const DEFAULT_LIFETIME_SECS: i64 = 3600;
 /// Source, possibly overriding the requested duration".
 pub(crate) const MAX_LIFETIME_SECS: i64 = 86_400;
 
-pub(crate) fn dt(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&chrono::Utc))
+pub(crate) fn dt(s: &str) -> Option<time::OffsetDateTime> {
+    antares_model::datetime::parse(s)
 }
 
 /// Record whose map this is, so 5.5.14's "cannot be accessed" covers a map
@@ -72,7 +71,7 @@ fn map_live(doc: &Value) -> bool {
     doc.get("expiresAt")
         .and_then(Value::as_str)
         .and_then(dt)
-        .is_some_and(|e| e > chrono::Utc::now())
+        .is_some_and(|e| e > time::OffsetDateTime::now_utc())
 }
 
 /// 4.22 for EntityMaps: a map a read will not serve is a map nothing can
@@ -187,8 +186,8 @@ pub(crate) async fn map_put(
 /// own maps instead of ending the transactions of every other subject.
 async fn evict_one_map(st: &AppState, tenant: &TenantId, new: &Value) -> Result<(), NgsiError> {
     let subject = new.get(crate::policy::SUBJECT_MEMBER);
-    let mut own: Option<(Option<chrono::DateTime<chrono::Utc>>, String)> = None;
-    let mut any: Option<(Option<chrono::DateTime<chrono::Utc>>, String)> = None;
+    let mut own: Option<(Option<time::OffsetDateTime>, String)> = None;
+    let mut any: Option<(Option<time::OffsetDateTime>, String)> = None;
     crate::csource::walk_docs(st, tenant, Kind::EntityMap, |d| {
         let Some(id) = d.get("id").and_then(Value::as_str) else {
             return Ok(());
@@ -225,9 +224,9 @@ pub(crate) fn map_too_wide(cap: usize) -> NgsiError {
 /// duration": every writer of a map's expiresAt goes through this. An
 /// absent or unreadable expiry is left alone: 5.5.14 keeps it unusable.
 fn clamp_expiry(doc: &mut Value) {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let ceiling = now
-        .checked_add_signed(chrono::Duration::seconds(MAX_LIFETIME_SECS))
+        .checked_add(time::Duration::seconds(MAX_LIFETIME_SECS))
         .unwrap_or(now);
     if doc
         .get("expiresAt")
@@ -236,10 +235,7 @@ fn clamp_expiry(doc: &mut Value) {
         .is_some_and(|e| e > ceiling)
     {
         if let Some(o) = doc.as_object_mut() {
-            o.insert(
-                "expiresAt".into(),
-                json!(ceiling.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-            );
+            o.insert("expiresAt".into(), json!(ceiling.to_utc_millis()));
         }
     }
 }
@@ -348,12 +344,12 @@ pub(crate) fn expires_at(params: &HashMap<String, String>) -> Result<String, Ngs
             .clamp(1, MAX_LIFETIME_SECS),
         None => DEFAULT_LIFETIME_SECS,
     };
-    // `secs` is clamped to MAX_LIFETIME_SECS above, far inside chrono's range.
-    let now = chrono::Utc::now();
+    // `secs` is clamped to MAX_LIFETIME_SECS above, far inside the range of a DateTime.
+    let now = time::OffsetDateTime::now_utc();
     Ok(now
-        .checked_add_signed(chrono::Duration::seconds(secs))
+        .checked_add(time::Duration::seconds(secs))
         .unwrap_or(now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .to_utc_millis())
 }
 
 /// 5.14.1.4 / 5.14.2.4 / 5.14.3.4: every /entityMaps/{id} method opens the
@@ -739,20 +735,20 @@ mod tests {
     /// for; an unparseable duration is BadRequestData.
     #[test]
     fn clause_5_14_4_expires_at_is_broker_bounded() {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let at = |p: &[(&str, &str)]| {
             let s = expires_at(&params(p)).expect("expiry");
             dt(&s).expect("RFC 3339 expiry")
         };
         let default = at(&[]);
         assert!(
-            (default - now).num_seconds() >= DEFAULT_LIFETIME_SECS - 5
-                && (default - now).num_seconds() <= DEFAULT_LIFETIME_SECS + 5,
+            (default - now).whole_seconds() >= DEFAULT_LIFETIME_SECS - 5
+                && (default - now).whole_seconds() <= DEFAULT_LIFETIME_SECS + 5,
             "no suggestion → the default lifetime"
         );
         let capped = at(&[("entityMapLifetime", "P30D")]);
         assert!(
-            (capped - now).num_seconds() <= MAX_LIFETIME_SECS,
+            (capped - now).whole_seconds() <= MAX_LIFETIME_SECS,
             "a client cannot exceed the broker ceiling"
         );
         let zero = at(&[("entityMapLifetime", "PT0S")]);
@@ -808,8 +804,8 @@ mod tests {
         doc["entityMap"] = json!({"urn:a": ["@none"], "urn:b": ["@none"]});
         map_put(&st, &t, doc).await.expect("stored");
         let read_by_page = map_read(&st, &t, id).await.expect("map");
-        let later = (chrono::Utc::now() + chrono::Duration::seconds(3000))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let later =
+            (time::OffsetDateTime::now_utc() + time::Duration::seconds(3000)).to_utc_millis();
         assert!(map_set_expiry(&st, &t, id, &later).await.expect("update"));
         assert_ne!(read_by_page["expiresAt"], json!(later));
         map_prune(&st, &t, id, &["urn:a".to_owned()])
@@ -847,8 +843,8 @@ mod tests {
         json!({
             "id": id,
             "type": "EntityMap",
-            "expiresAt": (chrono::Utc::now() + chrono::Duration::seconds(600))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "expiresAt": (time::OffsetDateTime::now_utc() + time::Duration::seconds(600))
+                .to_utc_millis(),
             "entityMap": {},
             "linkedMaps": {},
         })
@@ -948,8 +944,8 @@ mod tests {
         let t = TenantId::default();
         // inside the lifetime ceiling, so the stored expiries stay apart
         let at = |m: u32| {
-            (chrono::Utc::now() + chrono::Duration::minutes(i64::from(m) + 1))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            (time::OffsetDateTime::now_utc() + time::Duration::minutes(i64::from(m) + 1))
+                .to_utc_millis()
         };
         let with = |id: &str, who: &str, m: u32| {
             let mut doc = live_map(id);
@@ -996,7 +992,7 @@ mod tests {
     async fn clause_5_5_14_stored_expiry_never_exceeds_the_broker_ceiling() {
         let st = AppState::new("antares-em-clamp".into());
         let t = TenantId::default();
-        let ceiling = chrono::Utc::now() + chrono::Duration::seconds(MAX_LIFETIME_SECS);
+        let ceiling = time::OffsetDateTime::now_utc() + time::Duration::seconds(MAX_LIFETIME_SECS);
         let far = "urn:ngsi-ld:entitymap:far";
         let mut doc = live_map(far);
         doc["expiresAt"] = json!("2099-01-01T00:00:00.000Z");
@@ -1006,10 +1002,13 @@ mod tests {
             .expect("a clamped map is still live");
         let at = dt(stored["expiresAt"].as_str().expect("expiresAt")).expect("RFC 3339 expiry");
         assert!(
-            at <= ceiling + chrono::Duration::seconds(5),
+            at <= ceiling + time::Duration::seconds(5),
             "a client cannot pin an EntityMap past the broker ceiling: {at}"
         );
-        assert!(at > chrono::Utc::now(), "the map stays usable: {at}");
+        assert!(
+            at > time::OffsetDateTime::now_utc(),
+            "the map stays usable: {at}"
+        );
         // an expiry inside the ceiling is stored verbatim, not rewritten
         let near = "urn:ngsi-ld:entitymap:near";
         let doc = live_map(near);

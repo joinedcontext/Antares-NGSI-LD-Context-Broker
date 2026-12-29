@@ -1546,6 +1546,7 @@ pub(crate) async fn sweep_expired_socket_subscriptions(st: &AppState, tenant: &T
 mod tests {
     use super::*;
     use antares_jsonld::Loader;
+    use antares_model::datetime::DateTimeExt;
     use serde_json::json;
 
     fn receiver_info(pairs: Value) -> Map<String, Value> {
@@ -2188,8 +2189,11 @@ mod tests {
             norm(&sub(json!({"expiresAt": "2099-01-01T00:00:00,500Z"}))).is_ok(),
             "a comma fraction separator is legal (4.6.3)"
         );
-        let soon = (chrono::Utc::now() + chrono::Duration::seconds(30))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let soon = (time::OffsetDateTime::now_utc() + time::Duration::seconds(30))
+            .replace_nanosecond(0)
+            .expect("0 is a nanosecond")
+            .to_utc_millis()
+            .replace(".000Z", "Z");
         assert!(
             norm(&sub(json!({ "expiresAt": soon }))).is_ok(),
             "a whole-second DateTime 30s ahead is in the future: {soon}"

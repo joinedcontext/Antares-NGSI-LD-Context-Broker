@@ -14,6 +14,7 @@
 #![allow(clippy::unwrap_used)] // an unwrap here is the assertion
 
 use crate::common;
+use antares_model::datetime::DateTimeExt;
 
 use antares_api::AppState;
 use axum::body::Body;
@@ -429,9 +430,9 @@ async fn clause_5_8_6_a_periodic_subscription_with_an_unparseable_q_reads_nothin
     let (st, spy) = seeded().await;
     let tenant = antares_model::TenantId::new("default").expect("tenant");
     let id = "urn:ngsi-ld:Subscription:stale-q";
-    let created = chrono::Utc::now() - chrono::Duration::seconds(10);
+    let created = time::OffsetDateTime::now_utc() - time::Duration::seconds(10);
     let sub = json!({"id": id, "type": "Subscription", "timeInterval": 1,
-        "createdAt": created.to_rfc3339(),
+        "createdAt": created.to_utc_millis(),
         "entities": [{"type": "https://uri.etsi.org/ngsi-ld/default-context/Vehicle"}],
         "q": "speed%3E10%29",
         "notification": {"endpoint": {"uri": "http://127.0.0.1:9/n"}}});
@@ -461,9 +462,9 @@ async fn an_unparseable_q_claims_no_periodic_firing() {
     st.nats = true;
     let tenant = antares_model::TenantId::new("default").expect("tenant");
     let id = "urn:ngsi-ld:Subscription:stale-q-claim";
-    let created = chrono::Utc::now() - chrono::Duration::seconds(10);
+    let created = time::OffsetDateTime::now_utc() - time::Duration::seconds(10);
     let sub = json!({"id": id, "type": "Subscription", "timeInterval": 1,
-        "createdAt": created.to_rfc3339(),
+        "createdAt": created.to_utc_millis(),
         "entities": [{"type": "https://uri.etsi.org/ngsi-ld/default-context/Vehicle"}],
         "q": "((",
         "notification": {"endpoint": {"uri": "http://127.0.0.1:9/n"}}});

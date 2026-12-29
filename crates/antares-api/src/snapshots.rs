@@ -25,6 +25,7 @@ use crate::negotiate::{
     tenant_from, ApiError, ApiResult, BodyKind, CleanParams,
 };
 use crate::state::{now_iso, AppState};
+use antares_model::datetime::DateTimeExt;
 use antares_model::{NgsiError, TenantId, API_ROOT};
 use antares_store::CurrentStateDriverExt;
 use antares_store::Kind;
@@ -68,19 +69,19 @@ fn expires_at(meta: &Map<String, Value>) -> Result<String, NgsiError> {
             .clamp(1, MAX_LIFETIME_SECS),
         None => DEFAULT_LIFETIME_SECS,
     };
-    // `secs` is clamped to MAX_LIFETIME_SECS above, far inside chrono's range.
-    let now = chrono::Utc::now();
+    // `secs` is clamped to MAX_LIFETIME_SECS above, far inside the range of a DateTime.
+    let now = time::OffsetDateTime::now_utc();
     Ok(now
-        .checked_add_signed(chrono::Duration::seconds(secs))
+        .checked_add(time::Duration::seconds(secs))
         .unwrap_or(now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .to_utc_millis())
 }
 
 fn expired(meta: &Value) -> bool {
     meta.get("expiresAt")
         .and_then(Value::as_str)
-        .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
-        .is_some_and(|e| e < chrono::Utc::now())
+        .and_then(antares_model::datetime::parse)
+        .is_some_and(|e| e < time::OffsetDateTime::now_utc())
 }
 
 /// The internal tenant holding the synth-tenant -> (owner, snapshot id)
@@ -2495,13 +2496,12 @@ mod clause_5_16 {
     async fn clause_5_16_1_4_lifetime_is_clamped_and_expiry_removes_the_snapshot() {
         let mut o = Map::new();
         o.insert("snapshotLifetime".into(), json!("P10Y"));
-        let exp = chrono::DateTime::parse_from_rfc3339(&expires_at(&o).expect("expiresAt"))
-            .expect("rfc3339")
-            .with_timezone(&chrono::Utc);
-        let limit = chrono::Utc::now() + chrono::Duration::seconds(MAX_LIFETIME_SECS);
+        let exp =
+            antares_model::datetime::parse(&expires_at(&o).expect("expiresAt")).expect("rfc3339");
+        let limit = time::OffsetDateTime::now_utc() + time::Duration::seconds(MAX_LIFETIME_SECS);
         assert!(exp <= limit, "the configured limit was not applied: {exp}");
         assert!(
-            exp > chrono::Utc::now() + chrono::Duration::days(6),
+            exp > time::OffsetDateTime::now_utc() + time::Duration::days(6),
             "the suggested lifetime was ignored: {exp}"
         );
         assert!(validate(
