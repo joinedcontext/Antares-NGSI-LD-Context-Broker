@@ -29,7 +29,7 @@ sonic-rs = { workspace = true, optional = true }
 futures-util = { workspace = true, features = ["std"] }
 # the tenant digest.
 sha2 = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 icu_collator = { workspace = true }
 icu_locale_core = { workspace = true }
 uuid = { workspace = true }

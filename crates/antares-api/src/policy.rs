@@ -17,6 +17,7 @@
 //! [`TIMEOUT`] denies. A deployment that wires in a broken engine loses
 //! service, never its access rules.
 
+use antares_model::datetime::DateTimeExt;
 use antares_ql::geo::GeoQuery;
 use antares_ql::QNode;
 use axum::http::HeaderMap;
@@ -378,35 +379,33 @@ pub struct Window {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeBound {
     /// This instant.
-    At(chrono::DateTime<chrono::Utc>),
+    At(time::OffsetDateTime),
     /// This long before now.
-    Ago(chrono::Duration),
+    Ago(time::Duration),
 }
 
 impl TimeBound {
-    fn at(self, now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    fn at(self, now: time::OffsetDateTime) -> time::OffsetDateTime {
         match self {
             Self::At(t) => t,
-            Self::Ago(d) => now
-                .checked_sub_signed(d)
-                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
+            Self::Ago(d) => now.checked_sub(d).unwrap_or(antares_model::datetime::MIN),
         }
     }
 
     /// The bound at `now` in milliseconds, the precision 4.11 accepts: a
     /// start (`up`) rounds up and an end down, so rounding only narrows.
-    fn render(self, now: chrono::DateTime<chrono::Utc>, up: bool) -> String {
+    fn render(self, now: time::OffsetDateTime, up: bool) -> String {
         let t = self.at(now);
-        let sub = i64::from(t.timestamp_subsec_nanos() % 1_000_000);
+        let sub = i64::from(t.nanosecond() % 1_000_000);
         let t = if up && sub > 0 {
-            t.checked_add_signed(chrono::Duration::nanoseconds(
+            t.checked_add(time::Duration::nanoseconds(
                 1_000_000_i64.saturating_sub(sub),
             ))
             .unwrap_or(t)
         } else {
             t
         };
-        t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        t.to_utc_millis()
     }
 }
 
@@ -414,7 +413,7 @@ impl Window {
     /// Whether an instance observed at `observed_at` falls inside, the
     /// bounds resolved against `now`; 4.11's half-open comparison.
     #[must_use]
-    pub fn admits(&self, observed_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn admits(&self, observed_at: &str, now: time::OffsetDateTime) -> bool {
         let t = antares_model::dt_key(observed_at);
         self.from
             .is_none_or(|b| t >= antares_model::dt_key(&b.render(now, true)))
@@ -426,7 +425,7 @@ impl Window {
     /// Whether every instance observed at or after `start` is past this
     /// window's start, the bound resolved against `now`.
     #[must_use]
-    pub fn opens_by(&self, start: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn opens_by(&self, start: &str, now: time::OffsetDateTime) -> bool {
         self.from.is_none_or(|b| {
             antares_model::dt_key(start) >= antares_model::dt_key(&b.render(now, true))
         })
@@ -913,7 +912,7 @@ impl Filter {
             },
             None => (None, None),
         };
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         for w in &self.temporal {
             if let Some(b) = w.from.map(|b| b.render(now, true)) {
                 from = Some(match from {
@@ -2941,7 +2940,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect()
         };
-        let t = |s: &str| TimeBound::At(s.parse().unwrap());
+        let t = |s: &str| TimeBound::At(antares_model::datetime::parse(s).unwrap());
         let between = Filter {
             temporal: Box::new([Window {
                 from: Some(t("2026-01-01T01:00:00Z")),
@@ -3025,8 +3024,8 @@ mod tests {
         // a relative start rounds up to the millisecond, an end down
         let slide = Filter {
             temporal: Box::new([Window {
-                from: Some(TimeBound::Ago(chrono::Duration::nanoseconds(1))),
-                to: Some(TimeBound::Ago(chrono::Duration::nanoseconds(1))),
+                from: Some(TimeBound::Ago(time::Duration::nanoseconds(1))),
+                to: Some(TimeBound::Ago(time::Duration::nanoseconds(1))),
             }]),
             ..Filter::default()
         };
@@ -3055,9 +3054,14 @@ mod tests {
     #[test]
     fn a_bound_rounds_only_inward_and_a_window_is_half_open() {
         let at = |ns: u32| {
-            TimeBound::At(chrono::DateTime::from_timestamp(1_767_225_600, ns).expect("an instant"))
+            TimeBound::At(
+                time::OffsetDateTime::from_unix_timestamp_nanos(
+                    1_767_225_600_000_000_000 + i128::from(ns),
+                )
+                .expect("an instant"),
+            )
         };
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         for (ns, start, end) in [
             (0, "00.000", "00.000"),
             (500, "00.001", "00.000"),

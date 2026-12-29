@@ -4,6 +4,7 @@
 //! reference. Pure data — no SQL, no I/O; the memory arm consumes these
 //! filters too, it just never gets a `decided` outcome.
 
+use antares_model::datetime::DateTimeExt;
 use serde_json::Value;
 
 pub use antares_ql::geo::{GeoSpec, Rel, LOCATION_IRI};
@@ -252,14 +253,14 @@ pub fn expired_at(v: &Value, now: &str) -> bool {
 /// A stored DateTime as an instant: 4.6.3 allows a comma seconds-fraction,
 /// which RFC 3339 parsing refuses, so it is canonicalized first. `None` when
 /// it is no DateTime.
-pub fn instant(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_rfc3339(&canonical_datetime(s)).ok()
+pub fn instant(s: &str) -> Option<time::OffsetDateTime> {
+    antares_model::datetime::parse(&canonical_datetime(s))
 }
 
 /// The UTC-Z millisecond stamp the stores judge 4.22 against, the form the
 /// read boundary compares `expiresAt` with.
 pub fn now_utc() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    time::OffsetDateTime::now_utc().to_utc_millis()
 }
 
 /// 4.6.3: "In requests, also a comma instead of a decimal point may be used

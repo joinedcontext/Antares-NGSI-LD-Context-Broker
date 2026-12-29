@@ -18,6 +18,7 @@
 #![allow(clippy::unwrap_used)] // an unwrap here is the assertion
 
 use crate::common;
+use antares_model::datetime::DateTimeExt;
 
 use antares_api::AppState;
 use antares_model::TenantId;
@@ -78,8 +79,7 @@ async fn create_entity(st: &AppState, id: &str) {
 async fn state_with_a_seeded_map() -> AppState {
     let st = AppState::new("me".into());
     create_entity(&st, "urn:ngsi-ld:Vehicle:one").await;
-    let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires = (time::OffsetDateTime::now_utc() + time::Duration::hours(1)).to_utc_millis();
     st.store
         .create(
             &TenantId::default(),

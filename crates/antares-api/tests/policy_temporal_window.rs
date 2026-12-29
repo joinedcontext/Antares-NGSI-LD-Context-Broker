@@ -13,11 +13,12 @@ use antares_api::policy::{
     Window,
 };
 use antares_api::AppState;
+use antares_model::datetime::DateTimeExt;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 
 const ID: &str = "urn:ngsi-ld:Vehicle:g6";
@@ -41,12 +42,15 @@ impl PolicyEngine for Narrowing {
     }
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn stamp(t: OffsetDateTime) -> String {
+    t.replace_nanosecond(0)
+        .expect("0 is a nanosecond")
+        .to_utc_millis()
+        .replace(".000Z", "Z")
 }
 
-fn at(s: &str) -> DateTime<Utc> {
-    s.parse().unwrap()
+fn at(s: &str) -> OffsetDateTime {
+    antares_model::datetime::parse(s).unwrap()
 }
 
 fn windows(w: Vec<Window>) -> Filter {
@@ -80,7 +84,7 @@ async fn send(st: &AppState, method: &str, uri: &str, body: Option<Value>) -> (S
 }
 
 /// A broker narrowing by `filter`, holding one Vehicle observed at `times`.
-async fn seeded(filter: Filter, times: &[DateTime<Utc>]) -> AppState {
+async fn seeded(filter: Filter, times: &[OffsetDateTime]) -> AppState {
     let mut st = AppState::new("me".into()).with_policy(Arc::new(Narrowing(filter)));
     antares_api::wire(&mut st).await;
     let speed: Vec<Value> = times
@@ -174,7 +178,7 @@ async fn the_callers_window_is_clamped_to_the_grant() {
 /// "The last 90 minutes" is resolved when the request is decided.
 #[tokio::test]
 async fn a_relative_grant_window_slides_with_now() {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let times = [now - Duration::hours(2), now - Duration::minutes(30)];
     let grant = windows(vec![Window {
         from: Some(TimeBound::Ago(Duration::minutes(90))),

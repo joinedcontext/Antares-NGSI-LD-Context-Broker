@@ -12,6 +12,7 @@
 //! changes the response of a write that already committed.
 
 use crate::state::{AppState, RecordMode};
+use antares_model::datetime::DateTimeExt;
 use antares_model::TenantId;
 use antares_store::{TemporalDriverExt as _, TemporalEvent};
 use serde_json::{Map, Value};
@@ -57,7 +58,7 @@ pub(crate) fn backfilled(doc: &Value, attr: &str, current: &Value, incoming: &Va
     }
     let at = |i: &Value| {
         i.get("observedAt").and_then(Value::as_str).and_then(|s| {
-            chrono::DateTime::parse_from_rfc3339(&antares_store::filter::canonical_datetime(s)).ok()
+            antares_model::datetime::parse(&antares_store::filter::canonical_datetime(s))
         })
     };
     let (Some(was), Some(now)) = (at(current), at(incoming)) else {
@@ -166,7 +167,7 @@ pub(crate) fn provenance(operation: &str) -> Value {
     let base = request.unwrap_or_else(|| serde_json::json!({"channel": "api"}));
     let mut out = crate::provenance::with_operation(&base, operation);
     if let Some(o) = out.as_object_mut() {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let now = time::OffsetDateTime::now_utc().to_utc_millis();
         o.insert("writtenAt".into(), Value::String(now));
     }
     out
@@ -348,12 +349,12 @@ type EntityRows = std::collections::HashMap<(String, String), LastRow>;
 /// An attribute's newest row, and the last late row written below it.
 struct LastRow {
     payload: Value,
-    at: chrono::DateTime<chrono::Utc>,
+    at: time::OffsetDateTime,
     /// A late instance (older than `at`) is judged against the last late row,
     /// or against `at` before there is one, so a replayed or retried batch
     /// of older seconds records one row per heartbeat, not one per second
     /// (a Vehicle wrote one row in 4.5 s under a 30 s heartbeat).
-    late: Option<(Value, chrono::DateTime<chrono::Utc>)>,
+    late: Option<(Value, time::OffsetDateTime)>,
 }
 static LAST_ROWS: std::sync::LazyLock<std::sync::Mutex<LastRows>> =
     std::sync::LazyLock::new(Default::default);
@@ -461,7 +462,7 @@ pub(crate) fn admits_change(
         RecordMode::Observed => return newly_observed(before, instance),
         RecordMode::OnChange(mode) => mode,
     };
-    let at = observed_at(instance).unwrap_or_else(chrono::Utc::now);
+    let at = observed_at(instance).unwrap_or_else(time::OffsetDateTime::now_utc);
     let payload = payload_of(instance);
     let key = (
         attr.to_owned(),
@@ -482,12 +483,12 @@ pub(crate) fn admits_change(
         .by_entity
         .entry((st.broker(), tenant.as_str().to_owned(), entity.to_owned()))
         .or_default();
-    let admits = |was: &Value, when: chrono::DateTime<chrono::Utc>| {
+    let admits = |was: &Value, when: time::OffsetDateTime| {
         if at == when {
             return payload != *was;
         }
-        let apart = at.signed_duration_since(when).abs();
-        apart.to_std().is_ok_and(|d| d >= mode.heartbeat) || moved(&mode, was, &payload)
+        let apart = at.since(when).unsigned_abs();
+        apart >= mode.heartbeat || moved(&mode, was, &payload)
     };
     match last.get_mut(&key) {
         Some(row) if at < row.at => {
@@ -545,11 +546,9 @@ pub(crate) fn forget_last_rows(st: &AppState, tenant: &TenantId, id: Option<&str
 }
 
 /// The instant `instance` was observed at, if it says.
-fn observed_at(instance: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+fn observed_at(instance: &Value) -> Option<time::OffsetDateTime> {
     let s = instance.get("observedAt")?.as_str()?;
-    chrono::DateTime::parse_from_rfc3339(&antares_store::filter::canonical_datetime(s))
-        .ok()
-        .map(|t| t.with_timezone(&chrono::Utc))
+    antares_model::datetime::parse(&antares_store::filter::canonical_datetime(s))
 }
 
 /// `record: observed`: whether `instance` carries an `observedAt` newer than

@@ -60,7 +60,7 @@ fn plain() -> Rule {
         attributes: vec!["speed".into()],
         temporal: vec![Window {
             from: Some(TimeBound::At(
-                "2026-01-01T00:00:00Z".parse().expect("instant"),
+                antares_model::datetime::parse("2026-01-01T00:00:00Z").expect("instant"),
             )),
             to: None,
         }],
@@ -329,7 +329,7 @@ async fn a_window_opening_after_the_start_keeps_the_cap_out_of_the_store() {
     let late = Rule {
         temporal: vec![Window {
             from: Some(TimeBound::At(
-                "2026-01-01T00:00:09Z".parse().expect("instant"),
+                antares_model::datetime::parse("2026-01-01T00:00:09Z").expect("instant"),
             )),
             to: None,
         }],
@@ -428,7 +428,7 @@ async fn a_window_closed_before_now_keeps_last_n_out_of_the_store() {
         temporal: vec![Window {
             from: None,
             to: Some(TimeBound::At(
-                "2026-01-01T00:00:09Z".parse().expect("instant"),
+                antares_model::datetime::parse("2026-01-01T00:00:09Z").expect("instant"),
             )),
         }],
         ..plain()
@@ -565,7 +565,7 @@ async fn a_type_only_rule_pages_in_the_store_through_its_attributes() {
     let opens_late = Rule {
         temporal: vec![Window {
             from: Some(TimeBound::At(
-                "2026-01-01T00:00:09Z".parse().expect("instant"),
+                antares_model::datetime::parse("2026-01-01T00:00:09Z").expect("instant"),
             )),
             to: None,
         }],

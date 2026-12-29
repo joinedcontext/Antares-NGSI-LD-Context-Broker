@@ -8,6 +8,7 @@
 
 #![cfg(feature = "postgres")]
 
+use antares_model::datetime::DateTimeExt;
 use antares_model::TenantId;
 use antares_sql::store::pg;
 use antares_sql::store::pg::maintenance::{
@@ -40,8 +41,7 @@ fn ty(type_iri: &str) -> HistoryScope<'_> {
 }
 
 fn ago(minutes: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::minutes(minutes))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    (time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes)).to_utc_millis()
 }
 
 async fn entity(

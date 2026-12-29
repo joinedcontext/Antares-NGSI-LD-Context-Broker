@@ -52,7 +52,7 @@ async-trait = "0.1"
 # `antares_jsonld::client_builder`, and trust anchors come from the
 # platform store (the image carries one) widened by ANTARES_EXTRA_CA_FILE.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 # 4.23.3 EXAMPLES 6/7: orderBy collation — ICU4X collator, compiled data
 icu_collator = "2"
 icu_locale_core = "2"
@@ -97,7 +97,7 @@ moka = { version = "0.12", features = ["sync"] }
 sonic-rs = "0.5"
 tikv-jemallocator = "0.8"
 tikv-jemalloc-ctl = { version = "0.8", features = ["stats"] }
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "json", "chrono", "uuid", "migrate", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "json", "time", "uuid", "migrate", "macros"] }
 # The JetStream change spine — official client, KV + streams in core
 # (0.50; pre-1.0 pin — upgrade in dedicated PRs)
 # Default features minus "websockets": the bus dials nats:// only, and that
