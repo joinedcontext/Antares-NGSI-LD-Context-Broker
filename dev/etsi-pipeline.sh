@@ -179,9 +179,9 @@ ETSI_RESULTS="${ETSI_RESULTS_DIR:-$RESULTS-etsi}"
 [ "$RUN_OURS" = 1 ] || RESULTS="$ETSI_RESULTS"
 mkdir -p "$RESULTS"
 
-# The exit traps delete the fetched suite and the stack. A timescale-nats cell
-# lost its suite as the background roll started, so only this shell may run
-# them; a forked one that tries says so in the log.
+# The exit traps delete the fetched suite and the stack. A background shell
+# killed before it has become its command runs the traps it was forked with, so
+# they act in this shell only.
 main_shell() {
   [ "$BASHPID" = "$$" ] || { echo "exit trap in forked shell $BASHPID, skipped" >&2; return 1; }
 }
@@ -494,10 +494,11 @@ context_status=0
 
 # 7. Report: suite table, per-broker CPU/RSS, spike attribution, downloadable
 # failure + sample CSVs, image size and the memory gate.
-kill "$MONITOR_PID" 2>/dev/null || true
 IMAGE_BYTES=$(docker image inspect antares-local:latest --format '{{.Size}}' 2>/dev/null || echo 0)
 ours_status=0
 if [ "$RUN_OURS" = 1 ]; then
+# the official copy alone keeps the sampler it started with
+kill "$MONITOR_PID" 2>/dev/null || true
 RESULTS="$RESULTS" STORE="$STORE" MEM_LIMIT_MB="$MEM_LIMIT_MB" IMAGE_BYTES="$IMAGE_BYTES" \
   python3 dev/etsi-report.py
 # the cell gate is this file (etsi-matrix.yml): a context fetched off-run fails it
