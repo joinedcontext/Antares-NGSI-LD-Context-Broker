@@ -176,11 +176,15 @@ The official copy is never stored here. Each run clones `develop` (or
 `requirements.txt`, runs it and deletes both. Both copies' venvs are built
 the same way: pip 26.3 with a seven-day release cooldown
 (`--uploaded-prior-to P7D`), so no package younger than a week is
-installed; our `.venv` from before that rule is rebuilt once. Nothing in the clone
-is edited: the broker URL, the callback host the mocks bind and the five
-IOP broker URLs reach it as `robot --variable`, the values our copy gets
-by rewriting its `variables.py`. Its `@context` is the one it names on
-forge, and its MQTT cases start their own mosquitto on a published port.
+installed; our `.venv` from before that rule is rebuilt once. The broker
+URL, the callback host the mocks bind and the five IOP broker URLs reach the
+clone as `robot --variable`, the values our copy gets by rewriting its
+`variables.py`. One thing in the clone is edited: the URL of its own
+`@context` files. forge marks them `must-revalidate` after 60 seconds, so
+the broker reads them again all through a run, and each answer slower than
+its 10-second fetch limit failed a case with `LdContextNotAvailable`. The
+pipeline serves the same files from the clone on port 8078, as it does for
+our copy. The MQTT cases start their own mosquitto on a published port.
 The robot directories come from the clone itself (every
 `TP/NGSI-LD/*/*`, every `*_TP` tree), so an upstream reorganisation needs
 no runner change. The results record what ran in `etsi-upstream.txt`
