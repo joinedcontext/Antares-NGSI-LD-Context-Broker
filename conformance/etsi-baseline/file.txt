@@ -3,6 +3,6 @@
 # docs/src/conformance.md, "Two suites". Line: <TP id>  <reason>  [note]
 # reason: our-bug | suite-bug | newer-spec | env
 url: https://forge.etsi.org/rep/data/ngsi-ld-test-suite.git
-commit: 5d008b855ad90df94263646298c2182d3285e21c
-date: 2026-12-28T06:05:09Z
+commit: dd9ef7e0eb61a0d5ee30b8f6c2a2ed4d32a50e6e
+date: 2026-12-30T08:43:31Z
 
