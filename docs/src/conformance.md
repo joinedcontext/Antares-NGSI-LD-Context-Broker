@@ -170,9 +170,11 @@ Every cell runs the ETSI test suite twice, from two copies:
 | ours | `ngsi-ld-test-suite/` | ETSI-derived and maintained here: TPs proven wrong against the clause text are fixed (`ngsi-ld-test-suite/testsuite-doubts.md`, [the defect list](#suite-and-spec-defects)), additions cover what the official set leaves untested, plus the IOP tree and `AntaresSpecificTests/` | every case green |
 | official | not in this repository | ETSI's suite as published, `https://forge.etsi.org/rep/data/ngsi-ld-test-suite.git`, branch `develop` | a baseline of known failures |
 
-The official copy is never stored here. Each run clones `develop` (or
-`ETSI_REF`, a branch, tag or commit) into a temporary directory with
-`dev/etsi-upstream.sh`, builds a venv there from that copy's own
+The official copy is never stored here. A CI run downloads `develop` once,
+in up to three tries, and hands that copy to every cell; the copy of the
+last run is cached for a day on which forge does not answer. Each cell
+clones it (locally: `develop` from forge, or `ETSI_REF`, a branch, tag or
+commit) into a temporary directory with `dev/etsi-upstream.sh`, builds a venv there from that copy's own
 `requirements.txt`, runs it and deletes both. Both copies' venvs are built
 the same way: pip 26.3 with a seven-day release cooldown
 (`--uploaded-prior-to P7D`), so no package younger than a week is

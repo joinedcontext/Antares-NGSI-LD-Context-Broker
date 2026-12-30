@@ -13,10 +13,11 @@ name: etsi-matrix
 # per-cell summary tables + one bundle (quick bundles are named
 # ETSI-quick-results so the Pages fold only ever renders full runs).
 # Beside every cell, etsi-upstream-cell runs the OFFICIAL ETSI suite on the
-# same image and store: cloned fresh from forge.etsi.org (develop) by the
-# pipeline, run as published, gated by its baseline of known failures
-# (conformance/etsi-baseline/<cell>.txt, dev/etsi-baseline.py). Forge
-# unreachable skips it without gating; our copy gates as before.
+# same image and store: develop of forge.etsi.org, downloaded once per run
+# (etsi-suite) and gated by its baseline of known failures
+# (conformance/etsi-baseline/<cell>.txt, dev/etsi-baseline.py). With forge
+# unreachable the cells take the copy of an earlier run; only without one is
+# the official suite skipped, not gated. Our copy gates as before.
 
 on:
   workflow_call:
@@ -180,6 +181,45 @@ jobs:
           echo "gate(${{ matrix.cell }}) = $gate"
           [ "$gate" = PASS ]
 
+  etsi-suite:
+    # One download from forge for every cell: seven at once, each with the
+    # whole history, ran into the fetch timeout on a slow day and turned
+    # single cells red. The cache holds the last copy for a day forge is
+    # down; etsi-upstream.txt names the commit a cell ran.
+    name: Download the official ETSI suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: etsi-mirror
+          key: etsi-suite-${{ github.run_id }}
+          restore-keys: etsi-suite-
+      - id: mirror
+        run: |
+          if head=$(dev/etsi-upstream.sh mirror etsi-mirror); then
+            echo "Official ETSI suite: $head" >> "$GITHUB_STEP_SUMMARY"
+            echo "key=etsi-suite-${head%% *}" >> "$GITHUB_OUTPUT"
+            tar cf etsi-mirror.tar etsi-mirror
+          else
+            echo "::warning::no copy of the official ETSI suite; each cell tries forge itself"
+          fi
+      - if: steps.mirror.outputs.key != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: official-suite-mirror
+          path: etsi-mirror.tar
+          retention-days: 1
+      - if: steps.mirror.outputs.key != '' && steps.mirror.outputs.key != steps.cache.outputs.cache-matched-key
+        uses: actions/cache/save@v6
+        with:
+          path: etsi-mirror
+          key: ${{ steps.mirror.outputs.key }}
+
   etsi-upstream-cell:
     # The official suite runs code this repository does not control (its
     # Robot files, Python libraries and requirements.txt, fetched at run
@@ -187,7 +227,7 @@ jobs:
     # checkout without persisted credentials. Same cells, same image
     # artifact as etsi-cell; it adds runners, not wall-clock.
     name: ${{ matrix.cell }} (official ETSI suite)
-    needs: [build, build-wasm]
+    needs: [build, build-wasm, etsi-suite]
     if: >-
       !cancelled() && needs.build.result == 'success' &&
       (needs['build-wasm'].result == 'success' || needs['build-wasm'].result == 'skipped')
@@ -239,6 +279,12 @@ jobs:
         if: ${{ matrix.wasm }}
         run: docker build -f Dockerfile.wasm -t antares-wasm-local:latest .
 
+      - name: The official suite downloaded once for this run
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: official-suite-mirror
+
       - name: Run the official suite through the ONE pipeline
         # Clones develop's HEAD into a temp dir (removed at the end) and
         # installs its requirements under a 7-day release cooldown.
@@ -255,7 +301,12 @@ jobs:
           SKIP_BUILD: "1"
           STOP_ON_ERROR: "0"
           CALLBACK_HOST: localhost
-        run: ./dev/etsi-pipeline.sh || true
+        run: |
+          if [ -f etsi-mirror.tar ]; then
+            tar xf etsi-mirror.tar
+            export ETSI_MIRROR="$PWD/etsi-mirror"
+          fi
+          ./dev/etsi-pipeline.sh || true
 
       - name: Upload cell results
         if: always()
