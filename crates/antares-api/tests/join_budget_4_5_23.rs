@@ -253,11 +253,12 @@ async fn join_expands_an_entity_at_its_shallowest_depth() {
         b["next"]["entity"]["next"]["entity"]["id"], "urn:ngsi-ld:N:d",
         "B at depth 1 carries C and C's D: {inline}"
     );
-    // Under A, B is depth 2 and already expanded elsewhere: embedded, not
-    // walked a second time.
-    let b_under_a = &inline["first"]["entity"]["next"]["entity"];
-    assert_eq!(b_under_a["id"], "urn:ngsi-ld:N:b", "{inline}");
-    assert!(b_under_a["next"].get("entity").is_none(), "{inline}");
+    // Under A, B is depth 2 and was met at depth 1, so it stays a plain
+    // reference (TS 104 175 10.4.2: "unless a URI has been previously
+    // encountered").
+    let b_under_a = &inline["first"]["entity"]["next"];
+    assert_eq!(b_under_a["object"], "urn:ngsi-ld:N:b", "{inline}");
+    assert!(b_under_a.get("entity").is_none(), "{inline}");
 
     let flat = get(
         &st,
@@ -293,12 +294,15 @@ async fn join_expands_an_entity_at_its_shallowest_depth() {
 #[tokio::test(flavor = "multi_thread")]
 async fn keyvalues_inline_join_follows_relationships_only() {
     let st = AppState::new("kv-join".into());
-    create(&st, json!({"id": "urn:ngsi-ld:T:1", "type": "T"})).await;
+    for id in ["urn:ngsi-ld:T:1", "urn:ngsi-ld:T:2", "urn:ngsi-ld:T:3"] {
+        create(&st, json!({"id": id, "type": "T"})).await;
+    }
     create(
         &st,
         json!({"id": "urn:ngsi-ld:M:1", "type": "M",
-               "note": {"type": "Property", "value": "urn:ngsi-ld:T:1"},
-               "next": {"type": "Relationship", "object": "urn:ngsi-ld:T:1"}}),
+               "note": {"type": "Property", "value": "urn:ngsi-ld:T:3"},
+               "next": {"type": "Relationship", "object": "urn:ngsi-ld:T:3"},
+               "again": {"type": "Relationship", "object": "urn:ngsi-ld:T:1"}}),
     )
     .await;
     create(
@@ -308,7 +312,7 @@ async fn keyvalues_inline_join_follows_relationships_only() {
                "notes": {"type": "ListProperty", "valueList": ["urn:ngsi-ld:T:1"]},
                "rel": {"type": "Relationship", "object": "urn:ngsi-ld:M:1"},
                "many": [{"type": "Relationship", "object": "urn:ngsi-ld:T:1"},
-                        {"type": "Relationship", "object": "urn:ngsi-ld:T:1",
+                        {"type": "Relationship", "object": "urn:ngsi-ld:T:2",
                          "datasetId": "urn:ngsi-ld:Dataset:b"}]}),
     )
     .await;
@@ -346,13 +350,20 @@ async fn keyvalues_inline_join_follows_relationships_only() {
             "the Relationship joins: {v}"
         );
         assert_eq!(
-            v["rel"]["note"], "urn:ngsi-ld:T:1",
+            v["rel"]["note"], "urn:ngsi-ld:T:3",
             "one level down too: {v}"
         );
-        assert_eq!(v["rel"]["next"]["id"], "urn:ngsi-ld:T:1", "{v}");
-        for ds in ["@none", "urn:ngsi-ld:Dataset:b"] {
+        assert_eq!(v["rel"]["next"]["id"], "urn:ngsi-ld:T:3", "{v}");
+        assert_eq!(
+            v["rel"]["again"], "urn:ngsi-ld:T:1",
+            "met at depth 1, so a plain URI here (10.4.2): {v}"
+        );
+        for (ds, id) in [
+            ("@none", "urn:ngsi-ld:T:1"),
+            ("urn:ngsi-ld:Dataset:b", "urn:ngsi-ld:T:2"),
+        ] {
             assert_eq!(
-                v["many"]["dataset"][ds]["id"], "urn:ngsi-ld:T:1",
+                v["many"]["dataset"][ds]["id"], id,
                 "each instance of a multi-instance Relationship joins: {v}"
             );
         }

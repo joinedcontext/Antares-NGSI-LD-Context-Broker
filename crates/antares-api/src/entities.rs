@@ -3943,9 +3943,9 @@ mod clause_4_5_23_bounds {
         assert_eq!(arr.len(), 2, "no other entity is in the array: {arr:?}");
     }
 
-    /// 4.5.23.1: a cyclic graph at a high joinLevel shall not cascade — the
-    /// walk stops at entities it already resolved and says so with an
-    /// NGSILD-Warning (6.3.17) instead of expanding fan-out^joinLevel.
+    /// 4.5.23.1: a cyclic graph at a high joinLevel shall not cascade: an
+    /// Entity the walk already met stays a plain reference instead of
+    /// expanding fan-out^joinLevel.
     #[tokio::test]
     async fn cyclic_inline_join_stops_instead_of_cascading() {
         let app = app();
@@ -3972,16 +3972,16 @@ mod clause_4_5_23_bounds {
         )
         .await;
         assert_eq!(parts.status, StatusCode::OK);
-        // 3^9 embeddings if the walk is unbounded; a handful if it is not
-        let embedded = body.to_string().matches("urn:ngsi-ld:Cyc:").count();
-        assert!(
-            embedded < 64,
-            "the cyclic walk cascaded: {embedded} entity references embedded"
-        );
-        assert!(
-            parts.headers.get("NGSILD-Warning").is_some(),
-            "a truncated Linked Entity Retrieval must be reported (6.3.17)"
-        );
+        // TS 104 175 10.4.2: B and C are embedded once each, the root never;
+        // every other link is a plain reference. Nothing is missing from the
+        // answer, so it carries no warning.
+        let text = body.to_string();
+        assert_eq!(text.matches(r#""entity":"#).count(), 2, "{body}");
+        for id in ids {
+            let whole = format!(r#""id":"{id}""#);
+            assert_eq!(text.matches(&whole).count(), 1, "{id}: {body}");
+        }
+        assert!(parts.headers.get("NGSILD-Warning").is_none());
     }
 
     /// 4.5.23.1: joinLevel bounds the depth, not the width — one retrieval
