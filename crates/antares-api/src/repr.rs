@@ -1117,13 +1117,11 @@ fn joined_repr(parent: &crate::repr::Repr, key_compact: &str, key_iri: &str) -> 
 pub(crate) use crate::bounds::MAX_JOIN_LOOKUPS;
 
 /// State of one Linked Entity Retrieval walk (4.5.23.1): the entity ids
-/// already resolved — a loop or a duplicate is never walked a second time —
-/// and the remaining lookup budget. `complete` goes false as soon as the walk
+/// already resolved (a loop or a duplicate stays a plain reference) and the
+/// remaining lookup budget. `complete` goes false as soon as the walk
 /// left something out, which the caller reports as an NGSILD-Warning.
 struct JoinWalk {
     seen: std::collections::BTreeSet<String>,
-    /// The `containedBy` ids: the client holds these, so none is embedded.
-    held: std::collections::BTreeSet<String>,
     budget: usize,
     complete: bool,
     /// The request's headers when distributed operations are on: a target
@@ -1142,14 +1140,12 @@ impl JoinWalk {
     /// remainder to the next, so the ceiling bounds the request rather than
     /// each of its entities.
     fn rooted(root: Option<&str>, contained_by: &[String], budget: usize) -> Self {
-        let held: std::collections::BTreeSet<String> = contained_by.iter().cloned().collect();
-        let mut seen = held.clone();
+        let mut seen: std::collections::BTreeSet<String> = contained_by.iter().cloned().collect();
         if let Some(id) = root {
             seen.insert(id.to_owned());
         }
         JoinWalk {
             seen,
-            held,
             budget,
             complete: true,
             remote: None,
@@ -1163,7 +1159,7 @@ impl JoinWalk {
 /// the linked entity representation (simplified). Operates on COMPACTED docs;
 /// `stored` is the Entity `compacted` was rendered from, in its internal
 /// form, which still tells a Relationship from a Property holding a URI.
-/// Returns false when 4.5.23.1 truncated the walk (loop, duplicate, budget).
+/// Returns false when the walk left something out (budget, failed lookup).
 pub async fn inline_join(
     st: &AppState,
     tenant: &TenantId,
@@ -1355,10 +1351,10 @@ fn slots_in(
 
 /// TS 104 175 7.7.4 Depth of retrieval: the walk goes breadth-first, one
 /// depth at a time, so the first time an Entity is met is at its shallowest
-/// depth, and that is where its own Linked Entities expand; every later
-/// encounter embeds it without walking it again (4.5.23.1). Depth-first, an
-/// Entity met first deep spent its one expansion there and stayed bare at
-/// depth 1. The lookup budget and the `seen` set are the same ones.
+/// depth, and that is where it is embedded and its own Linked Entities
+/// expand; every later encounter stays a plain reference (10.4.2).
+/// Depth-first, an Entity met first deep spent its one place there and was
+/// missing at depth 1.
 async fn inline_join_walk(
     st: &AppState,
     tenant: &TenantId,
@@ -1471,7 +1467,10 @@ async fn lookup_joined(
     level: usize,
     walk: &mut JoinWalk,
 ) -> Option<(Value, bool, Option<std::collections::BTreeSet<String>>)> {
-    if walk.held.contains(id) {
+    // TS 104 175 10.4.2: "unless a URI has been previously encountered": the
+    // Linking Entity, a `containedBy` id and an Entity this walk embedded
+    // before stay a plain reference.
+    if walk.seen.contains(id) {
         return None;
     }
     if walk.budget == 0 {
@@ -1500,17 +1499,8 @@ async fn lookup_joined(
     let shaped = apply(&target, child);
     let c = compact_for(child, &shaped, ctx);
     let links = child.key_values.then(|| linking_attrs(&target));
-    let mut expand = false;
-    if level > 1 {
-        if walk.seen.insert(id.to_owned()) {
-            expand = true;
-        } else {
-            // 4.5.23.1: an already-resolved target is a loop or a duplicate —
-            // it is still embedded, but its own links are not walked again.
-            walk.complete = false;
-        }
-    }
-    Some((c, expand, links))
+    walk.seen.insert(id.to_owned());
+    Some((c, level > 1, links))
 }
 
 /// 4.5.23.1 (TS 104 175 7.7.1): "Only Relationships targeting a locally
