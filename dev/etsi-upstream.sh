@@ -12,6 +12,10 @@
 #                                                (url ref commit date status);
 #                                                exit 3 = forge unreachable,
 #                                                exit 5 = no such ref upstream
+#   dev/etsi-upstream.sh mirror <dir>            bring the bare copy of ETSI_BRANCH in
+#                                                <dir> up to date, in several tries;
+#                                                forge silent = the copy stays as it
+#                                                was; exit 3 = there is none
 #   dev/etsi-upstream.sh changed <suite> <base>  name-status of every file changed
 #                                                between commit <base> and the
 #                                                checkout (fetches <base> when the
@@ -26,7 +30,9 @@
 #
 # Env: ETSI_UPSTREAM_URL (default the forge repo), ETSI_REF (branch, tag or
 # commit, short sha allowed; default develop), ETSI_BRANCH (branch a commit
-# is looked up on, default develop), ETSI_FETCH_TIMEOUT (seconds, default 300).
+# is looked up on, default develop), ETSI_FETCH_TIMEOUT (seconds, default 300),
+# ETSI_MIRROR (a directory `mirror` filled: read instead of the URL, so one
+# download from forge serves every cell of a run).
 #
 # The tree is untrusted data until a runner uses it: the clone runs no hooks,
 # follows no submodules, offers no credentials (the credential helpers are
@@ -51,6 +57,9 @@ GIT=(git -c credential.helper= -c core.hooksPath=/dev/null
 # a file:// URL is the offline self-test's stand-in for forge
 # (dev/etsi-baseline.py selftest); only https otherwise
 case "$URL" in file://*) GIT+=(-c protocol.file.allow=always) ;; esac
+if [ -n "${ETSI_MIRROR:-}" ]; then
+  GIT+=(-c protocol.file.allow=always -c "url.file://$(realpath "$ETSI_MIRROR").insteadOf=$URL")
+fi
 
 case "${1:-}" in
   fetch)
@@ -66,8 +75,11 @@ case "${1:-}" in
     # it: forge serves branch and tag names, not abbreviated shas
     if [[ "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then fetch_ref="$BRANCH" pick="$REF"; else fetch_ref="$REF" pick=FETCH_HEAD; fi
     if ! timeout "$TIMEOUT" "${GIT[@]}" -C "$dst" fetch -q --filter=blob:none --no-tags origin "$fetch_ref"; then
-      # forge answers but has no such ref: a wrong ETSI_REF, red, not skipped
-      if timeout "$TIMEOUT" "${GIT[@]}" ls-remote -q "$URL" HEAD >/dev/null 2>&1; then
+      # forge answers but has no such ref (2): a wrong ETSI_REF, red, not
+      # skipped. A ref that is there means the fetch itself was too slow.
+      found=0
+      timeout "$TIMEOUT" "${GIT[@]}" ls-remote -q --exit-code "$URL" "$fetch_ref" >/dev/null 2>&1 || found=$?
+      if [ "$found" = 2 ]; then
         printf 'url=%s\nref=%s\nstatus=error: ref %s not found upstream\n' "$URL" "$REF" "$fetch_ref" > "$dir/etsi-upstream.txt"
         echo "ETSI upstream: $URL has no ref $fetch_ref" >&2
         exit 5
@@ -87,6 +99,19 @@ case "${1:-}" in
     printf 'url=%s\nref=%s\ncommit=%s\ndate=%s\nstatus=fetched\n' \
       "$URL" "$REF" "$commit" "$date" > "$dir/etsi-upstream.txt"
     echo "$commit"
+    ;;
+  mirror)
+    dir="${2:?usage: mirror <dir>}"
+    [ -f "$dir/HEAD" ] || "${GIT[@]}" init -q --bare "$dir"
+    # no maintenance in the background: the caller packs the copy right after
+    GIT+=(-c maintenance.auto=false -c gc.auto=0)
+    for try in 1 2 3; do
+      timeout "$TIMEOUT" "${GIT[@]}" -C "$dir" fetch -q --no-tags "$URL" "+refs/heads/$BRANCH:refs/heads/$BRANCH" && break
+      echo "ETSI upstream: try $try to fetch $BRANCH from $URL failed" >&2
+      [ "$try" = 3 ] || sleep "${ETSI_RETRY_PAUSE:-20}"
+    done
+    "${GIT[@]}" -C "$dir" log -1 --format='%H %cI' "refs/heads/$BRANCH" 2>/dev/null \
+      || { rm -rf "$dir"; exit 3; }
     ;;
   changed)
     suite="${2:?usage: changed <suite> <base>}"; base="${3:?usage: changed <suite> <base>}"

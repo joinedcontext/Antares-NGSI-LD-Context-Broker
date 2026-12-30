@@ -554,6 +554,28 @@ def selftest():
             check=False,
         )
         assert bad.returncode == 3, bad
+        # one mirror serves the cells, also when forge is gone afterwards
+        mirror = {**env, "ETSI_MIRROR": str(tmp / "mirror"), "ETSI_RETRY_PAUSE": "0"}
+        away = {**mirror, "ETSI_UPSTREAM_URL": f"file://{tmp}/missing"}
+        for how, code in ((away, 3), (mirror, 0), (away, 0)):
+            m = subprocess.run(
+                [upstream_sh, "mirror", str(tmp / "mirror")],
+                env={**how, "ETSI_MIRROR": ""},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert m.returncode == code, m
+            assert m.stdout.split()[:1] == ([] if code else [b]), m
+        far = subprocess.run(
+            [upstream_sh, "fetch", str(tmp / "far")],
+            env=away,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert far.returncode == 0 and far.stdout.strip() == b, far
+        assert read_kv(tmp / "far" / "etsi-upstream.txt")["url"].endswith("/missing")
         # a commit pinned by short sha comes through its branch
         short = subprocess.run(
             [upstream_sh, "fetch", str(tmp / "short")],
