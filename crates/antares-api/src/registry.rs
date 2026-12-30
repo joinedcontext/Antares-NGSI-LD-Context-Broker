@@ -450,7 +450,7 @@ pub fn csr_matches_subscription(sub: &Value, reg: &Value, ctx: &Context) -> bool
             };
             match reg.get(&member) {
                 Some(geom) => {
-                    if !gq.matches_geometry(geom) {
+                    if !gq.may_match_in(geom) {
                         return false;
                     }
                 }

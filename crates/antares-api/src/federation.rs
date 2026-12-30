@@ -494,11 +494,11 @@ fn reg_candidate<'a>(
         }
     }
     // 5.2.9 location + 4.3.6.1: a geo-scoped registration is only consulted
-    // when the query's geo filter matches its geometry; a registration
+    // when its geometry may hold a match for the query's geo filter; a registration
     // without `location` is unconstrained.
     if let Some(gq) = &spec.geo {
         if let Some(geom) = doc.get("location") {
-            if !gq.matches_geometry(geom) {
+            if !gq.may_match_in(geom) {
                 return None;
             }
         }
