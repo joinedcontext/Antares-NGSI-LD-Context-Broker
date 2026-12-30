@@ -962,6 +962,19 @@ fn role_pairs_exactly_once_semantics() {
         "timeInterval=2 over 9 s must fire ~4 times single-winner; {firings} means \
          the pair double-fires or intervals stopped"
     );
+    // Left behind, it fires on through every later broker on this database, and
+    // the receiver's port may by then belong to another test's receiver.
+    let resp = http(
+        api1,
+        "DELETE",
+        &format!("/ngsi-ld/v1/subscriptions/{iv_sub_id}"),
+        Some(&tenant),
+        None,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 204"),
+        "interval sub delete: {resp}"
+    );
 
     // ---- registration mirror consistent across BOTH api pods ----
     let (src_port, src_seen) = receiver();
