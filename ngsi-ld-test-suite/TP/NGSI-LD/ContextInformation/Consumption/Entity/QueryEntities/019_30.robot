@@ -98,18 +98,19 @@ ${holed_polygon}=               [[[0,0],[10,0],[10,10],[0,10],[0,0]],[[4,4],[6,4
     [Tags]    e-query    4_10    since_v1.9.1
     near;maxDistance==2000    LineString    [[0,61],[10,61]]    200    0
 
-019_30_11 Near Closest Point Selection Is Metric At High Latitude
+019_30_11 Near Holds For The Whole Target At High Latitude
     [Documentation]    4.10 "in meters": from [0,85], the highlat probe line's
     ...    lon-offset end [1,85] is ~9.7 km away (1 deg of longitude at lat 85)
-    ...    while its lat-offset end [0,85.6] is ~67 km — metric selection must
-    ...    pick the lon-offset end, planar lon/lat selection would not
+    ...    and its lat-offset end [0,85.6] ~67 km, so the whole line is within a
+    ...    70 km buffer
     [Tags]    e-query    4_10    since_v1.9.1
-    near;maxDistance==20000    Point    [0,85]    200    1
+    near;maxDistance==70000    Point    [0,85]    200    1
 
-019_30_12 Near High Latitude Negative Control
-    [Documentation]    4.10: ~9.6 km is outside a 5 km buffer — must NOT match
+019_30_12 Near Partly In Range Negative Control
+    [Documentation]    4.10: only the lon-offset end is within a 20 km buffer. The
+    ...    entity "has to be within the buffer geometric object", so it must NOT match
     [Tags]    e-query    4_10    since_v1.9.1
-    near;maxDistance==5000    Point    [0,85]    200    0
+    near;maxDistance==20000    Point    [0,85]    200    0
 
 019_30_13 Infinite MaxDistance Is Rejected
     [Documentation]    4.10 PositiveNumber is an RFC 8259 Number — "inf" is not a
