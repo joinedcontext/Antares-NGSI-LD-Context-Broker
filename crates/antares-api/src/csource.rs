@@ -1279,7 +1279,7 @@ pub async fn query_registrations(
                     named => ctx.compact_iri(&ctx.expand_key(named)),
                 };
                 match doc.get(&member) {
-                    Some(geom) if g.matches_geometry(geom) => {}
+                    Some(geom) if g.may_match_in(geom) => {}
                     _ => return false,
                 }
             }

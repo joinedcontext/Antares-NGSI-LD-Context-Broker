@@ -400,6 +400,44 @@ impl GeoQuery {
             Georel::Overlaps => target.relate(q).is_overlaps(),
         }
     }
+
+    /// The query against the area a Context Source Registration covers. TS
+    /// 104 175 12.3.3.4: it matches "if the location directly matches or if
+    /// the location possibly contains locations that would match the
+    /// geoquery". Contact with the edge counts as possible: one source asked
+    /// for nothing costs less than one left out.
+    pub fn may_match_in(&self, area: &Value) -> bool {
+        if self.matches_geometry(area) {
+            return true;
+        }
+        let (Some(t), Some(c)) = (
+            area.get("type").and_then(Value::as_str),
+            area.get("coordinates"),
+        ) else {
+            return false;
+        };
+        let Ok(area) = parse_geometry(t, c) else {
+            return false;
+        };
+        // a Point contains no location but itself
+        if matches!(area, geo_types::Geometry::Point(_)) {
+            return false;
+        }
+        let q = &self.query_geom;
+        match &self.rel {
+            Georel::Near { max, min } => {
+                max.is_none_or(|m| min_distance_m(q, &area) <= m)
+                    && min.is_none_or(|m| {
+                        in_metres(q, &area).is_some() && !within_buffer(q, &area, m)
+                    })
+            }
+            Georel::Equals | Georel::Contains => q.relate(&area).is_coveredby(),
+            Georel::Within | Georel::Intersects | Georel::Overlaps => {
+                area.relate(q).is_intersects()
+            }
+            Georel::Disjoint => !area.relate(q).is_coveredby(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +463,54 @@ mod tests {
         let g = q("near;minDistance==1000", "Point", "[10,60]");
         assert!(g.matches_geometry(&geoval("Point", json!([10.0, 61.0]))));
         assert!(!g.matches_geometry(&geoval("Point", json!([10.0, 60.001]))));
+    }
+
+    /// TS 104 175 12.3.3.4: a registration matches when its area may hold a
+    /// location that matches, for each relationship; an area that cannot
+    /// does not.
+    #[test]
+    fn a_registered_area_matches_when_it_may_hold_a_matching_location() {
+        let square =
+            |x: f64, d: f64| json!([[[x, 0.0], [x + d, 0.0], [x + d, d], [x, d], [x, 0.0]]]);
+        let area = geoval("Polygon", square(0.0, 10.0));
+        let far = geoval("Polygon", square(50.0, 10.0));
+        let city = square(4.0, 1.0).to_string();
+        for (rel, gtype, coords) in [
+            ("near;maxDistance==5000", "Point", "[5,5]"),
+            ("within", "Polygon", city.as_str()),
+            ("intersects", "Polygon", city.as_str()),
+            ("overlaps", "Polygon", city.as_str()),
+            ("contains", "Point", "[5,5]"),
+            ("equals", "Point", "[5,5]"),
+        ] {
+            let g = q(rel, gtype, coords);
+            assert!(g.may_match_in(&area), "{rel}");
+            assert!(!g.may_match_in(&far), "{rel} far away");
+        }
+        // part of the area is farther than the minimum, or outside the polygon
+        let world = "[[[-1,-1],[20,-1],[20,20],[-1,20],[-1,-1]]]";
+        for (some, none) in [
+            (
+                q("near;minDistance==5000", "Point", "[5,5]"),
+                q("near;minDistance==5000000", "Point", "[5,5]"),
+            ),
+            (
+                q("disjoint", "Polygon", &city),
+                q("disjoint", "Polygon", world),
+            ),
+        ] {
+            assert!(some.may_match_in(&area), "{:?}", some.rel);
+            assert!(
+                !none.may_match_in(&geoval("Polygon", square(2.0, 3.0))),
+                "{:?}",
+                none.rel
+            );
+        }
+        // a Point is matched as itself
+        let edge = geoval("Point", json!([4.0, 0.5]));
+        assert!(!q("within", "Polygon", &city).may_match_in(&edge));
+        assert!(!q("near;maxDistance==5000", "Point", "[5,5]")
+            .may_match_in(&json!({"type": "Polygon"})));
     }
 
     /// A self-intersecting (bow-tie) query ring is evaluated, not refused: ETSI `019_11_06`
