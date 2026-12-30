@@ -19,11 +19,14 @@
 #
 # variables.py is left to the callers' sed lines (SUITE_CONTEXT), because
 # etsi-run.sh restores that file on exit.
+#
+# The official copy gets the same service in its temp clone: CONTEXT_SUITE
+# names the clone, CONTEXT_RAW the forge prefix, CONTEXT_PORT another port.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SUITE=ngsi-ld-test-suite
-RAW=https://raw.githubusercontent.com/joinedcontext/Antares-NGSI-LD-Context-Broker/dev/ngsi-ld-test-suite/resources/jsonld-contexts/
+SUITE="${CONTEXT_SUITE:-ngsi-ld-test-suite}"
+RAW="${CONTEXT_RAW:-https://raw.githubusercontent.com/joinedcontext/Antares-NGSI-LD-Context-Broker/dev/ngsi-ld-test-suite/resources/jsonld-contexts/}"
 PORT="${CONTEXT_PORT:-8079}"
 LOCAL="http://localhost:$PORT/"
 STATE="${CONTEXT_STATE:-$PWD/${RESULTS:-results}/local-context}"
@@ -62,5 +65,5 @@ case "${1:-}" in
     rm -f "$STATE/pid" "$STATE/files"
     ;;
   *)
-    sed -n '2,19p' "$0"; exit 2 ;;
+    sed -n '2,25p' "$0"; exit 2 ;;
 esac

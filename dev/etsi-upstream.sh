@@ -3,8 +3,9 @@
 #
 # Nothing of the ETSI suite lives in this repository: every run clones
 # ETSI_UPSTREAM_URL at ETSI_REF into a temp dir the caller owns and deletes,
-# and runs it as published. Adaptation to this harness happens in the runner
-# (robot --variable), never in the fetched tree.
+# and runs it. Adaptation to this harness happens in the runner (robot
+# --variable); the one edit to the fetched tree is the URL of its @context
+# files, which the pipeline serves from the clone (dev/etsi-local-context.sh).
 #
 #   dev/etsi-upstream.sh fetch <dir>             clone into <dir>/ngsi-ld-test-suite;
 #                                                writes <dir>/etsi-upstream.txt

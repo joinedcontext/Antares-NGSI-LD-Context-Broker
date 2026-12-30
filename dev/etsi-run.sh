@@ -42,7 +42,7 @@ case "${TESTSUITE:-ours}" in
       RESULTS_DIR="${ETSI_RESULTS_DIR:-$RESULTS_DIR-etsi}" dev/etsi-run.sh; etsi_status=$?
     exit $(( ours_status || etsi_status )) ;;
   etsi)
-    # The official copy, run as published: no file in it is touched. What
+    # The official copy: no file in it is touched here. What
     # our copy gets by sed on variables.py it gets as robot --variable.
     # ETSI_SUITE given = a tree the caller fetched (and deletes); unset = fetch one
     # for this run into a temp dir, removed on exit with its venv.
@@ -73,15 +73,17 @@ case "${TESTSUITE:-ours}" in
     hostpath="${BROKER_URL#*://}"
     root_path=""
     [ "$hostpath" = "${hostpath#*/}" ] || root_path="/${hostpath#*/}"
-    # Same values as our copy's sed lines. Not set: the suite @context and the
-    # MQTT host, which stay the copy's own (its context from forge, its own
-    # mosquitto on 127.0.0.1 — the brokers are host-networked).
+    # Same values as our copy's sed lines. Not set: the MQTT host, which stays
+    # the copy's own (its mosquitto on 127.0.0.1, the brokers are
+    # host-networked). ETSI_CONTEXT is the clone's @context served by the
+    # pipeline; without it the copy reads its context from forge.
     EXTRA=(--variable "url:$api_url" --variable "temporal_api_url:$api_url"
            --variable "notification_server_host:$CALLBACK_HOST"
            --variable "context_source_host:$CALLBACK_HOST"
            --variable "context_server_host:$CALLBACK_HOST"
            --variable "entities_path:${root_path%/}/entities"
            --exclude config_no_temporal)
+    [ -n "${ETSI_CONTEXT:-}" ] && EXTRA+=(--variable "ngsild_test_suite_context:$ETSI_CONTEXT")
     [ "$STOP_ON_ERROR" = 1 ] && EXTRA+=(--exitonfailure)
     [ "${MQTT:-1}" = 1 ] || EXTRA+=(--exclude '*mqtt*')
     mkdir -p "$RESULTS_DIR"

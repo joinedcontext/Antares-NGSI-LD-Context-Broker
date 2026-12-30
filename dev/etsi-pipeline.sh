@@ -388,8 +388,16 @@ start_sampler() { # $1 = results dir the samples belong to
 }
 start_sampler "$RESULTS"
 
+# dev/etsi-local-context.sh for the official clone
+etsi_context() {
+  CONTEXT_SUITE="$ETSI_SUITE" CONTEXT_PORT=8078 RESULTS="$ETSI_RESULTS" \
+  CONTEXT_RAW=https://forge.etsi.org/rep/data/ngsi-ld-test-suite/-/raw/develop/resources/jsonld-contexts/ \
+    dev/etsi-local-context.sh "$1"
+}
+
 teardown() {
   kill "$MONITOR_PID" 2>/dev/null || true
+  [ -n "${ETSI_CONTEXT:-}" ] && { etsi_context stop || true; }
   [ -n "${ETSI_TMP:-}" ] && rm -rf "$ETSI_TMP"
   [ -n "$ROLL_PID" ] && { kill "$ROLL_PID" 2>/dev/null || true; }
   rm -f "$PHASE_FILE"
@@ -509,12 +517,17 @@ fi
 
 # 8. The official suite, as published, on the same stack: serial dirs
 # against broker1, every *_TP tree against all five. Same broker URLs and
-# callback host as ours, given as robot --variable; its @context and MQTT
-# host stay its own. Gate: dev/etsi-baseline.py, not 100% green.
+# callback host as ours, given as robot --variable; its MQTT host stays its
+# own. Its @context files are served from the clone: forge marks them
+# must-revalidate after 60 s, so every slow answer of forge failed a TP
+# (LdContextNotAvailable). Gate: dev/etsi-baseline.py, not 100% green.
 etsi_status=0
 if [ "$RUN_ETSI" = 1 ]; then
   if [ "$ETSI_OK" = 1 ]; then
     if [ "$RUN_OURS" = 1 ]; then rm -f "$PHASE_FILE"; start_sampler "$ETSI_RESULTS"; fi
+    ETSI_CONTEXT=$(etsi_context start) \
+      || { echo "could not serve the official suite's context locally"; exit 1; }
+    export ETSI_CONTEXT
     if [ -n "${ETSI_SERIAL// /}" ]; then
       TESTSUITE=etsi ETSI_SUITE="$ETSI_SUITE" ETSI_VENV="$ETSI_VENV" \
       BROKER_URL=http://localhost:9090/ngsi-ld/v1 \
@@ -539,6 +552,7 @@ if [ "$RUN_ETSI" = 1 ]; then
             --variable "notification_server_host:${CALLBACK_HOST:-localhost}" \
             --variable "context_source_host:${CALLBACK_HOST:-localhost}" \
             --variable "context_server_host:${CALLBACK_HOST:-localhost}" \
+            --variable "ngsild_test_suite_context:$ETSI_CONTEXT" \
             --variable "b1_url:http://localhost:9090$etsi_api" \
             --variable "b2_url:http://localhost:9091$etsi_api" \
             --variable "b3_url:http://localhost:9092$etsi_api" \
@@ -548,6 +562,8 @@ if [ "$RUN_ETSI" = 1 ]; then
       done
     fi
     kill "$MONITOR_PID" 2>/dev/null || true
+    # recorded, not gated: a TP that read its context from forge is still a result
+    etsi_context check | tee "$ETSI_RESULTS/local-context-check.txt" || true
     commit=$(sed -n 's/^commit=//p' "$ETSI_RESULTS/etsi-upstream.txt")
     RESULTS="$ETSI_RESULTS" STORE="$STORE" MEM_LIMIT_MB="$MEM_LIMIT_MB" IMAGE_BYTES="$IMAGE_BYTES" \
     SUITE_LABEL="ETSI suite ${ETSI_REF:-develop} @ ${commit:0:12}, $(sed -n 's/^date=//p' "$ETSI_RESULTS/etsi-upstream.txt")" \
