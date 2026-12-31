@@ -5,9 +5,9 @@
 #   dev    — default branch. Maintainers push, everyone else opens a pull
 #            request that lands by rebase or squash with ci.yml green.
 #            No force push, no deletion, linear history.
-#   main   — the latest release. Only the release run of full.yml moves
-#            it (a merge commit of the released commit); nobody else
-#            updates it, no force push, no deletion.
+#   main   — the latest release. The release run of full.yml moves it
+#            (a merge commit of the released commit). No force push, no
+#            deletion.
 #   v*     — release tags. Once pushed, never moved and never deleted.
 #
 # Needs a token with Administration: write on the repository, in GH_TOKEN
@@ -97,15 +97,15 @@ checks() { # context...
 hard='{ "type": "deletion" }, { "type": "non_fast_forward" }'
 # RepositoryRole 5 is admin: the maintainers, who push to dev.
 admins='[ { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always" } ]'
-# Integration 15368 is the GitHub Actions app: full.yml's release run.
-actions='[ { "actor_id": 15368, "actor_type": "Integration", "bypass_mode": "always" } ]'
 
 # Nobody bypasses the tag and dev rules.
 ruleset protect-tags 'refs/tags/v*' '[]' "[ $hard, { \"type\": \"update\" } ]"
 ruleset protect-dev refs/heads/dev '[]' "[ $hard, { \"type\": \"required_linear_history\" } ]"
 # The release run moves main after the whole grid is green on the
-# released commit; no pull request or person updates it.
-ruleset protect-main refs/heads/main "$actions" "[ $hard, { \"type\": \"update\" } ]"
+# released commit. GitHub takes no Actions app as a bypass actor here (422),
+# so main cannot be closed to everyone else: whoever has write access can
+# push to it. Revisit when a second person gets write access.
+ruleset protect-main refs/heads/main '[]' "[ $hard ]"
 
 # Maintainers bypass this one, which is what lets them push commits to dev.
 ruleset dev-pull-requests refs/heads/dev "$admins" "[

@@ -476,8 +476,8 @@ jobs:
   main:
     # main is the latest release: a merge commit of the released commit on
     # top of the previous release, pushed by this job (the protect-main
-    # ruleset lets GitHub Actions, and nobody else, update it). The docs
-    # link tree/main for the reference manifests and ADRs of the release.
+    # ruleset refuses force pushes and deletion). The docs link
+    # tree/main for the reference manifests and ADRs of the release.
     name: Move main to the release
     if: inputs.release != '' && success()
     needs: github-release
