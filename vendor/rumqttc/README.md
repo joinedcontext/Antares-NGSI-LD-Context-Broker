@@ -14,6 +14,9 @@ certificate or key still `NoValidCertInChain`/`NoValidKeyInChain`; the `tls::tes
 pins both. The 18 `use pretty_assertions::assert_eq;` test imports are gone too (the
 dev-dependency was removed), so `cargo test -p rumqttc --lib` runs from the workspace root.
 
+`Cargo.toml` allows the `deprecated` lint: rustls 0.23.49 deprecates
+`ClientConfig::builder()`, which `src/` calls as published.
+
 Why: every rumqttc release and upstream main pin `rustls-webpki ^0.102.8`, which has
 RUSTSEC-2026-0049/-0098/-0099/-0104 and GHSA-82j2-j2ch-gfr8, fixed only in 0.103
 (upstream issues bytebeamio/rumqtt#1046 and #1067; PRs #1037, #1072 and #1073 unmerged).

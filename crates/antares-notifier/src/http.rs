@@ -26,6 +26,34 @@ impl HttpSink {
     }
 }
 
+/// An absolute http(s) URL with an authority and a host, the only endpoint
+/// this binding can send to. Every other form is BadRequestData, whose
+/// message names the URI with any userinfo stripped: it travels back in
+/// `detail` (5.5.3). `http:user:pass@host` (no `//`) is refused here, and
+/// its credential is not echoed.
+pub fn check_http_endpoint(uri: &str) -> Result<(), NgsiError> {
+    let safe = crate::redact_userinfo(uri);
+    // IETF RFC 3986 3.1: scheme names are case-insensitive, and
+    // `SinkRegistry::scheme_of` already lowercases to pick this sink.
+    let rest = uri
+        .split_once("://")
+        .filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| {
+            NgsiError::BadRequestData(format!("not an http(s) endpoint URI: {safe:?}"))
+        })?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = rest[..authority_end]
+        .rsplit_once('@')
+        .map_or(&rest[..authority_end], |(_, h)| h);
+    if host.is_empty() {
+        return Err(NgsiError::BadRequestData(format!(
+            "http endpoint {safe:?} has no host"
+        )));
+    }
+    Ok(())
+}
+
 impl NotificationSink for HttpSink {
     fn schemes(&self) -> &'static [&'static str] {
         &["http", "https"]
@@ -34,26 +62,7 @@ impl NotificationSink for HttpSink {
     /// 5.2.15: the endpoint URI has to be dereferenceable — for this binding,
     /// an absolute http(s) URL with an authority.
     fn parse_endpoint(&self, uri: &str, _notifier_info: &[(&str, &str)]) -> Result<(), NgsiError> {
-        let safe = crate::redact_userinfo(uri);
-        // IETF RFC 3986 3.1: scheme names are case-insensitive, and
-        // `SinkRegistry::scheme_of` already lowercases to pick this sink.
-        let rest = uri
-            .split_once("://")
-            .filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
-            .map(|(_, rest)| rest)
-            .ok_or_else(|| {
-                NgsiError::BadRequestData(format!("not an http(s) endpoint URI: {safe:?}"))
-            })?;
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let host = rest[..authority_end]
-            .rsplit_once('@')
-            .map_or(&rest[..authority_end], |(_, h)| h);
-        if host.is_empty() {
-            return Err(NgsiError::BadRequestData(format!(
-                "http endpoint {safe:?} has no host"
-            )));
-        }
-        Ok(())
+        check_http_endpoint(uri)
     }
 
     fn deliver<'a>(
@@ -104,15 +113,27 @@ impl NotificationSink for HttpSink {
     }
 }
 
-/// 6.3.8: the headers one notification POST carries. `application/ld+json`
-/// holds its `@context` in the payload body and takes no Link header; the
-/// other two MIME types carry it in the header. Every `receiverInfo` pair
+/// TS 104 176 6.5.2: `Prefer: body=json` among the receiverInfo keeps the
+/// @context out of a GeoJSON body, and so moves it to the Link header. A
+/// header name reads in any case (RFC 9110 5.1).
+fn prefers_json_body(receiver_info: &[(String, String)]) -> bool {
+    receiver_info
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("Prefer") && v == "body=json")
+}
+
+/// 6.3.8: the headers one notification POST carries. `application/json`
+/// carries its `@context` in a Link header. `application/ld+json` holds it in
+/// the payload body and a GeoJSON FeatureCollection in its own `@context`
+/// member (ETSI 046_44), so neither takes the header. Every `receiverInfo` pair
 /// (and the tenant/snapshot markers the caller appended to it) becomes one
 /// custom header.
 fn headers(out: &Outbound) -> Vec<(String, String)> {
     let mut h = Vec::with_capacity(out.receiver_info.len() + 2);
     h.push(("Content-Type".to_owned(), out.accept.clone()));
-    if out.accept != "application/ld+json" {
+    if out.accept == "application/json"
+        || (out.accept == "application/geo+json" && prefers_json_body(&out.receiver_info))
+    {
         h.push(("Link".to_owned(), out.link.clone()));
     }
     // The client APPENDS every header it is handed, so a receiverInfo pair
@@ -186,8 +207,8 @@ mod tests {
         )
     }
 
-    /// 6.3.8: json and geo+json carry the @context in a Link header,
-    /// ld+json carries it in the body and takes none.
+    /// 6.3.8: json carries the @context in a Link header, ld+json and
+    /// geo+json carry it in the body and take none.
     #[test]
     fn link_header_follows_the_target_mime_type() {
         let names = |o: &Outbound| {
@@ -200,9 +221,14 @@ mod tests {
             names(&out("application/json", &[])),
             ["Content-Type", "Link"]
         );
+        assert_eq!(names(&out("application/geo+json", &[])), ["Content-Type"]);
         assert_eq!(
-            names(&out("application/geo+json", &[])),
-            ["Content-Type", "Link"]
+            names(&out("application/geo+json", &[("prefer", "body=ld+json")])),
+            ["Content-Type", "prefer"]
+        );
+        assert_eq!(
+            names(&out("application/geo+json", &[("prefer", "body=json")])),
+            ["Content-Type", "Link", "prefer"]
         );
         assert_eq!(names(&out("application/ld+json", &[])), ["Content-Type"]);
     }
@@ -230,26 +256,24 @@ mod tests {
     /// leaves the receiver two @context references to choose between.
     #[test]
     fn receiver_info_cannot_double_the_headers_the_binding_owns() {
-        for accept in ["application/json", "application/geo+json"] {
-            let h = headers(&out(
-                accept,
-                &[
-                    ("content-type", "text/plain"),
-                    ("LINK", "<https://evil>"),
-                    ("X-Kept", "yes"),
-                ],
-            ));
-            let named = |n: &str| {
-                h.iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case(n))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(named("Content-Type").len(), 1, "{accept}");
-            assert_eq!(named("Content-Type")[0].1, accept);
-            assert_eq!(named("Link").len(), 1, "{accept}");
-            assert!(named("Link")[0].1.contains("json-ld#context"), "{accept}");
-            assert_eq!(named("X-Kept").len(), 1, "an ordinary pair still travels");
-        }
+        let h = headers(&out(
+            "application/json",
+            &[
+                ("content-type", "text/plain"),
+                ("LINK", "<https://evil>"),
+                ("X-Kept", "yes"),
+            ],
+        ));
+        let named = |n: &str| {
+            h.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named("Content-Type").len(), 1);
+        assert_eq!(named("Content-Type")[0].1, "application/json");
+        assert_eq!(named("Link").len(), 1);
+        assert!(named("Link")[0].1.contains("json-ld#context"));
+        assert_eq!(named("X-Kept").len(), 1, "an ordinary pair still travels");
         // ld+json sets no Link of its own, so a pair keyed Link is ordinary
         let h = headers(&out("application/ld+json", &[("Link", "<https://x>")]));
         assert_eq!(
@@ -335,5 +359,52 @@ mod tests {
     #[test]
     fn serves_exactly_the_two_http_schemes() {
         assert_eq!(sink().schemes(), &["http", "https"]);
+    }
+
+    /// A 302 would re-send the notification as a body-less GET, and that
+    /// GET's 200 said nothing about the payload: over the POST client the
+    /// broker builds for this sink the 302 is the answer, booked a failure.
+    #[tokio::test]
+    async fn a_redirect_that_drops_the_body_is_no_delivery() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let resp = if buf[..n].starts_with(b"POST /moved") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}/gone\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let sink = HttpSink::new(
+            antares_jsonld::post_client_builder(antares_jsonld::EgressPolicy {
+                allow_private: true,
+                private_hosts: &[],
+            })
+            .build()
+            .expect("client"),
+        );
+        let o = out("application/json", &[]);
+        let err = sink
+            .deliver(&format!("http://{addr}/moved"), &o, Duration::from_secs(5))
+            .await
+            .expect_err("a redirected POST is not delivered");
+        assert!(err.message.contains("302"), "{}", err.message);
+        assert!(!err.timed_out);
+        // negative: a plain 200 to the POST is a delivery
+        sink.deliver(&format!("http://{addr}/ok"), &o, Duration::from_secs(5))
+            .await
+            .expect("delivered");
     }
 }

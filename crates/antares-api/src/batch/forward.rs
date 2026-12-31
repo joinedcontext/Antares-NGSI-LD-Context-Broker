@@ -91,6 +91,22 @@ pub(super) fn merge_remote_batch(
                     ));
                 }
             }
+            // 5.6.7.4: every forwarded Entity lands in S or E; one the
+            // source's answer names in neither is reported as an error
+            let named = |id: &str| {
+                ok.iter().any(|(o, _)| o == id)
+                    || err
+                        .iter()
+                        .any(|e| e.get("entityId").and_then(Value::as_str) == Some(id))
+            };
+            let unreported: Vec<&String> = sent_ids.iter().filter(|id| !named(id)).collect();
+            for id in unreported {
+                err.push(err_remote(
+                    Some(id),
+                    502,
+                    "forwarded batch operation did not report this entity",
+                ));
+            }
         }
         _ => {
             for id in sent_ids {
@@ -106,11 +122,10 @@ pub(super) fn merge_remote_batch(
 
 /// The registration-matching input of a batch (4.3.6.1): the ids, the
 /// expanded types and the expanded Attribute names the whole array carries,
-/// as one `CsrSpec`, together with the items in the shape a forward sends
-/// them. An entry whose body is not an object, or whose `@context` did not
-/// resolve, contributes nothing and is left to the local arm to report.
-pub(super) fn batch_spec(items: &[BatchItem]) -> (crate::registry::CsrSpec, Vec<FwdItem>) {
-    let mut fwd_items = Vec::new();
+/// as one `CsrSpec`. An entry whose body is not an object, or whose
+/// `@context` did not resolve, contributes nothing and is left to the local
+/// arm to report.
+pub(super) fn batch_spec(items: &[BatchItem]) -> crate::registry::CsrSpec {
     let mut spec = crate::registry::CsrSpec::default();
     let (mut types, mut ids, mut attrs) = (Vec::new(), Vec::new(), Vec::new());
     for (item, ctx) in items {
@@ -128,11 +143,10 @@ pub(super) fn batch_spec(items: &[BatchItem]) -> (crate::registry::CsrSpec, Vec<
             _ => {}
         }
         for k in o.keys() {
-            if !matches!(k.as_str(), "id" | "type" | "scope" | "@context") {
+            if k != "@context" && !antares_model::is_meta(k) {
                 attrs.push(c.expand_key(k));
             }
         }
-        fwd_items.push((o.clone(), c.clone()));
     }
     if !types.is_empty() {
         spec.types = Some(types);
@@ -143,7 +157,19 @@ pub(super) fn batch_spec(items: &[BatchItem]) -> (crate::registry::CsrSpec, Vec<
     if !attrs.is_empty() {
         spec.attrs = Some(attrs);
     }
-    (spec, fwd_items)
+    spec
+}
+
+/// The items in the shape a forward sends them, the ones [`batch_spec`]
+/// matched on; built only once a registration matched.
+pub(super) fn forward_items(items: &[BatchItem]) -> Vec<FwdItem> {
+    items
+        .iter()
+        .filter_map(|(item, ctx)| match (item.as_object(), ctx.as_ref()) {
+            (Some(o), Ok(c)) => Some((o.clone(), c.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What the forwards of one batch brought back: the ids a peer applied, each
@@ -183,23 +209,43 @@ pub(super) async fn forward_batch(
     fed_regs: &[crate::federation::FedReg],
     fwd_items: &[FwdItem],
 ) -> Remote {
-    let src = fwd_items
-        .first()
-        .map(|(_, c)| c.source.clone())
-        .unwrap_or(Value::Null);
-    let fwd = Fwd {
-        st,
-        headers,
-        tenant,
-        ctx_url: crate::federation::ctx_link_url(headers, &src),
-    };
     let mut query: Vec<(String, String)> = Vec::new();
     if let Some(o) = params.get("options") {
         query.push(("options".into(), o.clone()));
     }
     let mut remote = Remote::default();
+    // 5.5.7: each item is read under its own @context, so items are forwarded
+    // in one request per @context, in the order the array first names them
+    let mut groups: Vec<(&Value, Vec<&FwdItem>)> = Vec::new();
+    for item in fwd_items {
+        match groups.iter_mut().find(|(src, _)| **src == item.1.source) {
+            Some((_, members)) => members.push(item),
+            None => groups.push((&item.1.source, vec![item])),
+        }
+    }
+    for (src, members) in &groups {
+        let fwd = Fwd {
+            st,
+            headers,
+            tenant,
+            ctx_url: crate::federation::ctx_link_url(headers, src),
+        };
+        forward_group(&fwd, opts, fed_regs, &query, members, &mut remote).await;
+    }
+    remote
+}
+
+/// The items of one @context, forwarded to every matching registration.
+async fn forward_group(
+    fwd: &Fwd<'_>,
+    opts: WriteOpts,
+    fed_regs: &[crate::federation::FedReg],
+    query: &[(String, String)],
+    members: &[&FwdItem],
+    remote: &mut Remote,
+) {
     for reg in fed_regs {
-        let arr: Vec<Value> = fwd_items
+        let arr: Vec<Value> = members
             .iter()
             .filter_map(|(o, c)| crate::federation::reduce_to_scope(o, reg, c))
             .collect();
@@ -212,9 +258,9 @@ pub(super) async fn forward_batch(
             .collect();
         let op = opts.mode.batch_op();
         if reg.supports(op) {
-            fwd.batch(reg, opts.mode, &query, arr, &sent_ids, &mut remote)
+            fwd.batch(reg, opts.mode, query, arr, &sent_ids, remote)
                 .await;
-        } else if !fwd.singly(reg, opts, arr, &mut remote).await && reg.is_proxy() {
+        } else if !fwd.singly(reg, opts, arr, remote).await && reg.is_proxy() {
             // 5.6.7.4/5.6.8.4/5.6.9.4/5.6.20.4 last rung: "In case CSR is
             // an exclusive or redirect Context Source Registration, add an
             // Error of type Conflict for each Entity in IN to E."
@@ -228,7 +274,6 @@ pub(super) async fn forward_batch(
             }
         }
     }
-    remote
 }
 
 /// The request context every forward of one batch shares.
@@ -419,7 +464,7 @@ impl BatchFwd {
             created: true,
         }
     }
-    /// 5.6.4 Replace Entity.
+    /// 5.6.18 Replace Entity.
     fn replace() -> Self {
         Self {
             path: FwdPath::Entity,

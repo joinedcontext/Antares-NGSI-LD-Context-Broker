@@ -22,7 +22,7 @@ ${linking_entity_filename}=     building-relationship.jsonld
     inline    linked-entity-retrieval/building-non-existent-inline-flat-018-14.json
 018_14_02 Flat
     [Tags]    e-retrieve    5_7_1    4_5_23    since_v1.8.1
-    flat    linked-entity-retrieval/building-non-existent-inline-flat-018-14.json
+    flat    linked-entity-retrieval/building-non-existent-flat-018-14.json
 
 
 *** Keywords ***

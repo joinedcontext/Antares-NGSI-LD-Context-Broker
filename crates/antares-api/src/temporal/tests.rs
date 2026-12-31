@@ -2,6 +2,7 @@
 //! Unit tests of the temporal API, by clause.
 
 use super::*;
+use antares_model::datetime::DateTimeExt;
 
 #[cfg(test)]
 mod clause_4_11 {
@@ -251,11 +252,10 @@ mod clause_6_3_10 {
 
     /// 5-minute readings: the i-th instant from 2026-10-12T00:00Z on.
     fn five_minute(i: usize) -> String {
-        let t0 = chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z").expect("instant");
-        (t0 + chrono::Duration::minutes(5 * i as i64))
-            .to_utc()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
+        let t0 = antares_model::datetime::parse("2026-10-12T00:00:00Z").expect("instant");
+        (t0 + time::Duration::minutes(5 * i as i64))
+            .to_utc_millis()
+            .replace(".000Z", "Z")
     }
 
     fn windowed_at(n: usize) -> Windowed {
@@ -817,7 +817,7 @@ mod clause_4_5_19 {
             "2020-03-15T00:00:00Z",
         ]);
         let tq = TemporalQ {
-            timerel: "before".to_owned(),
+            timerel: crate::temporalq::Timerel::Before,
             time_at: "2020-04-01T00:00:00Z".to_owned(),
             end_time_at: None,
             timeproperty: "observedAt".to_owned(),
@@ -873,7 +873,7 @@ mod clause_4_5_19 {
         // data supplies it). The period must not run backwards.
         assert_eq!(
             one(&TemporalQ {
-                timerel: "before".to_owned(),
+                timerel: crate::temporalq::Timerel::Before,
                 time_at: "2030-01-01T00:00:00Z".to_owned(),
                 end_time_at: None,
                 timeproperty: "observedAt".to_owned(),
@@ -885,7 +885,7 @@ mod clause_4_5_19 {
         // not the last instant the data happens to hold.
         assert_eq!(
             one(&TemporalQ {
-                timerel: "between".to_owned(),
+                timerel: crate::temporalq::Timerel::Between,
                 time_at: "2020-09-01T12:00:00Z".to_owned(),
                 end_time_at: Some("2020-09-01T13:00:00Z".to_owned()),
                 timeproperty: "observedAt".to_owned(),
@@ -896,7 +896,7 @@ mod clause_4_5_19 {
         // after: timeAt STARTS the range, the data closes it.
         assert_eq!(
             one(&TemporalQ {
-                timerel: "after".to_owned(),
+                timerel: crate::temporalq::Timerel::After,
                 time_at: "2020-01-01T00:00:00Z".to_owned(),
                 end_time_at: None,
                 timeproperty: "observedAt".to_owned(),
@@ -911,7 +911,7 @@ mod clause_4_5_19 {
     async fn a_mixed_period_steps_by_both_components() {
         let w = windowed(&["2020-01-01T06:00:00Z", "2020-02-02T06:00:00Z"]);
         let tq = TemporalQ {
-            timerel: "after".to_owned(),
+            timerel: crate::temporalq::Timerel::After,
             time_at: "2020-01-01T00:00:00Z".to_owned(),
             end_time_at: None,
             timeproperty: "observedAt".to_owned(),
@@ -1235,15 +1235,12 @@ mod t3932_time_of_day {
 }
 
 #[cfg(test)]
-mod t4794_held_values_scopes_and_versions {
-    use super::{
-        aggregate_bucket, scope_match_intervals, time_weighted_avg, with_versions, AggrClass,
-        Windowed,
-    };
-    use serde_json::{json, Map, Value};
+mod t4794_held_values_and_scopes {
+    use super::{aggregate_bucket, scope_match_intervals, time_weighted_avg, AggrClass};
+    use serde_json::{json, Value};
 
-    fn at(s: &str) -> chrono::DateTime<chrono::FixedOffset> {
-        chrono::DateTime::parse_from_rfc3339(s).expect("instant")
+    fn at(s: &str) -> time::OffsetDateTime {
+        antares_model::datetime::parse(s).expect("instant")
     }
 
     /// an onChange value weighs by the time it held, the
@@ -1308,47 +1305,6 @@ mod t4794_held_values_scopes_and_versions {
         );
         assert!(scope_match_intervals(&json!({"scope": "/a"}), "/b").is_empty());
         assert!(scope_match_intervals(&json!({}), "/a").is_empty());
-    }
-
-    /// `versions=all` replaces an instance by every version
-    /// of the same measurement; one with no version stays.
-    #[test]
-    fn versions_replace_the_same_measurement_only() {
-        let speed = "https://x/speed";
-        let mut w = Windowed {
-            attrs: [
-                (
-                    speed.to_owned(),
-                    vec![
-                        json!({"value": 2, "observedAt": "2026-01-01T00:00:00Z"}),
-                        json!({"value": 5, "observedAt": "2026-01-02T00:00:00Z"}),
-                    ],
-                ),
-                ("https://x/other".to_owned(), vec![json!({"value": 1})]),
-            ]
-            .into_iter()
-            .collect(),
-            max_per_attr: 100,
-            ts_min: None,
-            ts_max: None,
-            truncated: false,
-            more: false,
-            cut_served: None,
-            held: Default::default(),
-        };
-        let mut chains = Map::new();
-        chains.insert(
-            speed.to_owned(),
-            json!([
-                {"value": 1, "observedAt": "2026-01-01T00:00:00.000Z"},
-                {"value": 2, "observedAt": "2026-01-01T00:00:00Z"},
-                {"value": 9, "observedAt": "2026-01-01T00:00:00Z", "datasetId": "urn:d"},
-            ]),
-        );
-        with_versions(&mut w, &chains);
-        let values: Vec<&Value> = w.attrs[speed].iter().map(|i| &i["value"]).collect();
-        assert_eq!(values, [&json!(1), &json!(2), &json!(5)]);
-        assert_eq!(w.attrs["https://x/other"], [json!({"value": 1})]);
     }
 
     /// Tables 4.5.19.1-1/2/3: each method over numbers, a List counted by

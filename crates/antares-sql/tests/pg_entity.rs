@@ -6,6 +6,7 @@
 // `postgres` feature; without it the file builds to nothing.
 #![cfg(feature = "postgres")]
 
+use antares_model::datetime::DateTimeExt;
 use antares_model::TenantId;
 use antares_sql::store::pg;
 use antares_sql::store::pg::entity::PgEntityStore;
@@ -898,7 +899,7 @@ async fn clause_5_5_6_a_page_is_served_where_the_whole_list_is_refused() {
     );
 
     let page = s
-        .list_page(&t, None, 1_000)
+        .list_page(&t, None, 1_000, &now())
         .await
         .expect("a page is never refused");
     assert_eq!(page.len(), 1_000, "a full page is a full page");
@@ -911,7 +912,7 @@ async fn clause_5_5_6_a_page_is_served_where_the_whole_list_is_refused() {
 
     // The cursor is exclusive and the walk keeps moving past the ceiling.
     let next = s
-        .list_page(&t, Some(first[999]), 3)
+        .list_page(&t, Some(first[999]), 3, &now())
         .await
         .expect("a page is never refused");
     let next: Vec<&str> = next.iter().filter_map(|d| d["id"].as_str()).collect();
@@ -930,6 +931,7 @@ async fn clause_5_5_6_a_page_is_served_where_the_whole_list_is_refused() {
             &t,
             Some(&format!("urn:ngsi-ld:Ceiling:{:06}", over - 2)),
             1_000,
+            &now(),
         )
         .await
         .expect("a page is never refused");
@@ -1018,6 +1020,10 @@ async fn a_first_write_waits_for_the_tenant_row_lock() {
 /// `{"@type": "DateTime", "@value": …}`. The pushdown decides `==` in the
 /// database, so a jsonpath that only addresses the member itself drops every
 /// row written the second way — rows the evaluator keeps.
+///
+/// A DateTime is compared as an instant (`eval::compare`), which no text
+/// comparison in SQL decides: the store answers undecided with every
+/// candidate, and the evaluator picks.
 #[tokio::test(flavor = "multi_thread")]
 async fn clause_4_9_a_typed_value_is_not_dropped_by_the_pushdown() {
     let url = require_db!();
@@ -1055,18 +1061,25 @@ async fn clause_4_9_a_typed_value_is_not_dropped_by_the_pushdown() {
         );
     }
 
-    // a macro, not a closure: the query is awaited and an async closure is
-    // not a stable language feature
-    macro_rules! q {
-        ($f:expr) => {
-            ids_of(&s.query(&t, $f).await.expect("query").rows)
-        };
+    let instant = antares_ql::parse_q("testedAt==2018-12-04T12:00:00Z").expect("parse");
+    let res = s
+        .query(
+            &t,
+            &antares_sql::store::pg::entity::EntityFilter {
+                q: Some(&instant),
+                expand: &ex,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("query");
+    assert!(!res.decided, "SQL claims to compare DateTimes as instants");
+    let kept = ids_of(&res.rows);
+    for id in ["urn:ngsi-ld:Vehicle:bare", "urn:ngsi-ld:Vehicle:typed"] {
+        assert!(kept.iter().any(|k| k == id), "{id} dropped from {kept:?}");
     }
+
     for (term, want) in [
-        (
-            "testedAt==2018-12-04T12:00:00Z",
-            vec!["urn:ngsi-ld:Vehicle:bare", "urn:ngsi-ld:Vehicle:typed"],
-        ),
         (
             "speed==60",
             vec!["urn:ngsi-ld:Vehicle:bare", "urn:ngsi-ld:Vehicle:typed"],
@@ -1083,7 +1096,9 @@ async fn clause_4_9_a_typed_value_is_not_dropped_by_the_pushdown() {
             expand: &ex,
             ..Default::default()
         };
-        assert_eq!(q!(&f), want, "{term}");
+        let res = s.query(&t, &f).await.expect("query");
+        assert!(res.decided, "{term}");
+        assert_eq!(ids_of(&res.rows), want, "{term}");
     }
 }
 
@@ -1688,4 +1703,78 @@ async fn a_slice_of_a_tenant_past_the_ceiling_is_served() {
             .map(|i| format!("urn:ngsi-ld:Test:{i:06}"))
             .collect::<Vec<_>>()
     );
+}
+
+fn now() -> String {
+    time::OffsetDateTime::now_utc().to_utc_millis()
+}
+
+/// 4.22 by one instant: the listing statement judges the Entities at the
+/// instant the caller strips instances at, so an Entity it admits is not
+/// dropped from the page afterwards (a short page reads as the end of a
+/// walk), whatever the database clock says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_judges_expiry_at_the_callers_instant() {
+    let url = require_db!();
+    let pool = pg::connect(&url, 5).await.expect("connect");
+    let s = PgEntityStore::new(pool.clone());
+    let t = TenantId::new("pglistnow").expect("tenant");
+    pg::ensure_tenant(&pool, &t).await.expect("tenant row");
+    let id = "urn:ngsi-ld:T:listnow";
+    let _ = s.delete(&t, id).await;
+    let doc = json!({"id": id, "type": ["T"],
+                     "createdAt": "2026-08-04T09:00:00Z", "modifiedAt": "2026-08-04T09:00:00Z",
+                     "expiresAt": "2099-01-01T00:00:00Z"});
+    assert!(s.create(&t, id, &doc).await.expect("create"));
+    // before the expiry: listed; after it: gone, page and count alike
+    let before = "2098-12-31T23:59:59.999Z";
+    let after = "2099-01-01T00:00:00.001Z";
+    assert_eq!(
+        s.list_page(&t, None, 10, before).await.expect("page").len(),
+        1
+    );
+    assert_eq!(
+        s.list_page(&t, None, 10, after).await.expect("page").len(),
+        0
+    );
+    assert_eq!(s.list_slice(&t, 0, 10, before).await.expect("slice").1, 1);
+    assert_eq!(s.list_slice(&t, 0, 10, after).await.expect("slice").1, 0);
+    let _ = s.delete(&t, id).await;
+}
+
+/// 4.22 with `q=!location`: an Entity whose only `location` instance has
+/// expired has no location to a read, and the store keeps it, although the
+/// stored geometry column is set until the prune rewrites the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_location_instance_counts_as_no_location() {
+    let url = require_db!();
+    let pool = pg::connect(&url, 5).await.expect("connect");
+    let s = PgEntityStore::new(pool.clone());
+    let t = TenantId::new("pgunlocatedexpired").expect("tenant");
+    pg::ensure_tenant(&pool, &t).await.expect("tenant row");
+    let loc = "https://uri.etsi.org/ngsi-ld/location";
+    let id = "urn:ngsi-ld:T:unlocatedexpired";
+    let _ = s.delete(&t, id).await;
+    let doc = json!({"id": id, "type": ["https://e.org/T"],
+        "createdAt": "2026-08-04T09:00:00Z", "modifiedAt": "2026-08-04T09:00:00Z",
+        loc: [{"type": "GeoProperty", "value": {"type": "Point", "coordinates": [1.0, 2.0]},
+               "expiresAt": "2020-01-01T00:00:00Z"}]});
+    assert!(s.create(&t, id, &doc).await.expect("create"));
+    let ast = antares_ql::parse_q("!location").expect("q");
+    let expand = |term: &str| {
+        if term == "location" {
+            loc.to_owned()
+        } else {
+            format!("https://uri.etsi.org/ngsi-ld/default-context/{term}")
+        }
+    };
+    let f = pg::entity::EntityFilter {
+        q: Some(&ast),
+        expand: &expand,
+        ..Default::default()
+    };
+    let out = s.query(&t, &f).await.expect("query");
+    let ids: Vec<&str> = out.rows.iter().filter_map(|d| d["id"].as_str()).collect();
+    assert_eq!(ids, [id], "decided={}", out.decided);
+    let _ = s.delete(&t, id).await;
 }

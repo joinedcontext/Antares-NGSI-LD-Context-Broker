@@ -22,13 +22,19 @@ fn ds_index_tenant() -> Option<TenantId> {
     TenantId::new_internal("distsub-index").ok()
 }
 
-async fn ds_get(st: &AppState, tenant: &TenantId, own_id: &str) -> Value {
-    st.store
-        .get(tenant, Kind::DistSub, own_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| json!({}))
+/// The mapping document of one own Subscription, `{}` when it has none.
+/// `None` when the store cannot answer: read as "no mapping", a failed read
+/// made an update create a second internal Registration Subscription and
+/// write a document without the remotes over the stored one, orphaning the
+/// copies at the sources. A caller stops instead (logged here).
+async fn ds_get(st: &AppState, tenant: &TenantId, own_id: &str) -> Option<Value> {
+    match st.store.get(tenant, Kind::DistSub, own_id).await {
+        Ok(doc) => Some(doc.unwrap_or_else(|| json!({}))),
+        Err(e) => {
+            tracing::warn!("subscription {own_id}: distributed mapping unreadable: {e}");
+            None
+        }
+    }
 }
 
 async fn ds_put(st: &AppState, tenant: &TenantId, own_id: &str, doc: Value) {
@@ -271,7 +277,9 @@ pub(crate) async fn on_subscription_created(st: &AppState, tenant: &TenantId, su
             false
         });
     if created {
-        let mut doc = ds_get(st, tenant, own_id).await;
+        let Some(mut doc) = ds_get(st, tenant, own_id).await else {
+            return;
+        };
         if let Some(o) = doc.as_object_mut() {
             o.insert("csr_sub".into(), Value::String(csr_id.clone()));
         }
@@ -305,11 +313,16 @@ pub(crate) async fn on_subscription_updated(st: &AppState, tenant: &TenantId, ow
         on_subscription_deleted(st, tenant, own_id).await;
         return;
     }
-    let csr_id = ds_get(st, tenant, own_id)
-        .await
+    let Some(mapping) = ds_get(st, tenant, own_id).await else {
+        return;
+    };
+    let csr_id = mapping
         .get("csr_sub")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    // the initial Context Source Notification of the updated Registration
+    // Subscription, started once the mapped copies are read below
+    let mut initial: Option<String> = None;
     match csr_id {
         None => {
             // became distributed only now (e.g. localOnly flipped off)
@@ -356,9 +369,43 @@ pub(crate) async fn on_subscription_updated(st: &AppState, tenant: &TenantId, ow
                     Ok::<(), NgsiError>(())
                 })
                 .await;
+            // 5.11.3.4 after the update: every registration matching now is
+            // notified, so one the update newly matches gets its copy
+            // (newlyMatching); one already mapped is left to the PATCH below
+            initial = Some(csr_id);
         }
     }
-    let remotes: Vec<(String, (String, String))> = ds_remotes(&ds_get(st, tenant, own_id).await);
+    // the updated Registration Subscription decides which mapped copies
+    // still match
+    let Some(mapping) = ds_get(st, tenant, own_id).await else {
+        return;
+    };
+    let csr = match mapping.get("csr_sub").and_then(Value::as_str) {
+        Some(csr_id) => st
+            .store
+            .get(tenant, Kind::DistSub, csr_id)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let csr_ctx = match &csr {
+        Some(c) => Some(crate::notify::sub_context(st, tenant, c).await),
+        None => None,
+    };
+    let Some(mapping) = ds_get(st, tenant, own_id).await else {
+        return;
+    };
+    let remotes: Vec<(String, (String, String))> = ds_remotes(&mapping);
+    // Read before the initial notification runs: a registration it maps now
+    // is getting its copy by POST, and a PATCH raced against that create
+    // reaches a remote subscription that may not exist yet.
+    if let Some(csr_id) = initial {
+        let (st2, t2) = (st.clone(), tenant.clone());
+        crate::spawn(async move {
+            crate::notify::csource_initial(&st2, &t2, &csr_id).await;
+        });
+    }
     for (reg_id, (endpoint, remote_id)) in remotes {
         let Some(reg) = st
             .store
@@ -369,16 +416,34 @@ pub(crate) async fn on_subscription_updated(st: &AppState, tenant: &TenantId, ow
         else {
             continue;
         };
-        if !crate::federation::doc_supports(&reg, "updateSubscription") {
-            continue;
+        // 5.11.2.4 noLongerMatching: the copy at a registration the updated
+        // Subscription no longer matches is deleted there and unmapped
+        if let (Some(c), Some(ctx)) = (&csr, &csr_ctx) {
+            if !crate::registry::csr_matches_subscription(c, &reg, ctx) {
+                let (st2, t2, own) = (st.clone(), tenant.clone(), own_id.to_owned());
+                crate::spawn(async move {
+                    on_csource_notification(&st2, &t2, &own, Some("noLongerMatching"), &[reg])
+                        .await;
+                });
+                continue;
+            }
         }
         let (st2, t2, sub2) = (st.clone(), tenant.clone(), sub.clone());
         let ctx_url = sub_ctx_url(st, &sub);
+        let own = own_id.to_owned();
         crate::spawn(async move {
             let ctx = crate::notify::sub_context(&st2, &t2, &sub2).await;
             let Some(mut copy) = reduced_copy(&st2, &sub2, &reg, &remote_id, &ctx) else {
+                // nothing this registration covers is watched any more:
+                // the copy there has nothing left to notify. Decided before
+                // the updateSubscription gate: a source without it still
+                // has its copy deleted (and unmapped) here.
+                on_csource_notification(&st2, &t2, &own, Some("noLongerMatching"), &[reg]).await;
                 return;
             };
+            if !crate::federation::doc_supports(&reg, "updateSubscription") {
+                return;
+            }
             copy.as_object_mut().map(|o| o.remove("id"));
             forward_sub(
                 &st2,
@@ -399,7 +464,9 @@ pub(crate) async fn on_subscription_updated(st: &AppState, tenant: &TenantId, ow
 /// 5.8.5.4: delete the internal CSR subscription (5.11.6) and forward the
 /// delete to every mapped remote supporting deleteSubscription.
 pub(crate) async fn on_subscription_deleted(st: &AppState, tenant: &TenantId, own_id: &str) {
-    let doc = ds_get(st, tenant, own_id).await;
+    let Some(doc) = ds_get(st, tenant, own_id).await else {
+        return;
+    };
     let csr_id = doc
         .get("csr_sub")
         .and_then(Value::as_str)
@@ -525,7 +592,10 @@ pub(crate) async fn on_csource_notification(
         else {
             continue;
         };
-        let mapped = ds_remotes(&ds_get(st, tenant, own_id).await)
+        let Some(mapping) = ds_get(st, tenant, own_id).await else {
+            return;
+        };
+        let mapped = ds_remotes(&mapping)
             .into_iter()
             .find(|(r, _)| r == reg_id)
             .map(|(_, v)| v);
@@ -601,23 +671,30 @@ pub(crate) async fn on_csource_notification(
                 )
                 .await;
             }
-            ("noLongerMatching", Some((_, remote_id)))
-                if crate::federation::doc_supports(reg, "deleteSubscription") =>
-            {
-                forward_sub(
-                    st,
-                    tenant,
-                    reqwest::Method::DELETE,
-                    format!("{endpoint}/ngsi-ld/v1/subscriptions/{remote_id}"),
-                    reg_id,
-                    reg,
-                    &ctx_url,
-                    &via,
-                    None,
-                )
-                .await;
+            ("noLongerMatching", Some((_, remote_id))) => {
+                // The copy no longer serves this Subscription, whatever the
+                // source supports: unmapped first, so a notification it
+                // still sends is not forwarded to the subscriber while the
+                // delete is in flight, or forever where the source cannot
+                // delete it.
                 ds_set_remote(st, tenant, own_id, reg_id, None).await;
                 inbound_delete(st, &remote_id).await;
+                // 5.8.1.4: the delete is forwarded where the registration
+                // "indicates support for the delete Subscription operation"
+                if crate::federation::doc_supports(reg, "deleteSubscription") {
+                    forward_sub(
+                        st,
+                        tenant,
+                        reqwest::Method::DELETE,
+                        format!("{endpoint}/ngsi-ld/v1/subscriptions/{remote_id}"),
+                        reg_id,
+                        reg,
+                        &ctx_url,
+                        &via,
+                        None,
+                    )
+                    .await;
+                }
             }
             _ => {}
         }
@@ -635,6 +712,65 @@ pub(crate) async fn on_csource_notification(
 /// name is expanded against `ctx` before it is compared or inserted, so the
 /// reduction happens in one representation — `expand_key` is idempotent on
 /// an absolute IRI, which is what the stored registration already holds.
+/// 5.8.1.4 "reduced to what is matched by the registration information":
+/// each selector of the Subscription against each EntityInfo of the
+/// registration. The subscriber's type stays when the EntityInfo names it
+/// (or no type), and its own id or idPattern stays, narrowed by the
+/// EntityInfo's id when it has none; a selector naming another id, or a type
+/// the EntityInfo lacks, is not provided there. A 4.17 type selection
+/// (`A|B`, `(A;B)`) is kept as written.
+fn intersect_selectors(own: &[Value], reg: &[&Value], ctx: &antares_jsonld::Context) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for r in reg {
+        // notification presentation arrayifies and compacts type
+        let r_types: Vec<String> = crate::registry::ei_types(r)
+            .into_iter()
+            .map(|t| ctx.expand_key(t))
+            .collect();
+        let r_id = r.get("id").and_then(Value::as_str);
+        let r_pattern = r.get("idPattern").and_then(Value::as_str);
+        let selectors: Vec<serde_json::Map<String, Value>> = if own.is_empty() {
+            vec![serde_json::Map::new()]
+        } else {
+            own.iter().filter_map(|s| s.as_object().cloned()).collect()
+        };
+        for mut s in selectors {
+            match s.get("type").and_then(Value::as_str) {
+                Some(t) if crate::entities::is_type_selection(t) => {}
+                Some(t) => {
+                    if !r_types.is_empty() && !r_types.iter().any(|r| *r == ctx.expand_key(t)) {
+                        continue;
+                    }
+                }
+                None => match r_types.first() {
+                    Some(t) => {
+                        s.insert("type".into(), Value::String(t.clone()));
+                    }
+                    None => continue,
+                },
+            }
+            let s_id = s.get("id").and_then(Value::as_str);
+            match (s_id, r_id) {
+                (Some(a), Some(b)) if a != b => continue,
+                (None, Some(b)) if !s.contains_key("idPattern") => {
+                    s.insert("id".into(), Value::String(b.to_owned()));
+                }
+                (None, None) if !s.contains_key("idPattern") => {
+                    if let Some(p) = r_pattern {
+                        s.insert("idPattern".into(), Value::String(p.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+            let s = Value::Object(s);
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 fn reduced_copy(
     st: &AppState,
     sub: &Value,
@@ -666,36 +802,26 @@ fn reduced_copy(
     o.retain(|k, _| !k.starts_with("__"));
     o.insert("id".into(), Value::String(remote_id.to_owned()));
     // reduce the entity selectors to the registration information
-    let reg_entities: Vec<Value> = reg
+    let reg_entities: Vec<&Value> = reg
         .get("information")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|i| i.get("entities").and_then(Value::as_array))
         .flatten()
-        .map(|e| {
-            let mut e = e.clone();
-            // notification presentation arrayifies type — EntitySelector
-            // wants the plain form back
-            if let Some(o) = e.as_object_mut() {
-                if let Some(t) = o
-                    .get("type")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .cloned()
-                {
-                    o.insert("type".into(), t);
-                }
-                if let Some(t) = o.get("type").and_then(Value::as_str) {
-                    let t = Value::String(ctx.expand_key(t));
-                    o.insert("type".into(), t);
-                }
-            }
-            e
-        })
         .collect();
     if !reg_entities.is_empty() {
-        o.insert("entities".into(), Value::Array(reg_entities));
+        let own: Vec<Value> = o
+            .get("entities")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let reduced = intersect_selectors(&own, &reg_entities, ctx);
+        if reduced.is_empty() {
+            // nothing the subscriber selects is provided by this source
+            return None;
+        }
+        o.insert("entities".into(), Value::Array(reduced));
     }
     // watchedAttributes ∩ the registration's attribute scope
     let reg_attrs: Vec<String> = reg
@@ -744,6 +870,12 @@ fn reduced_copy(
     }
     if let Some(n) = o.get_mut("notification").and_then(Value::as_object_mut) {
         for k in ["attributes", "pick", "omit"] {
+            n.remove(k);
+        }
+        // the copy notifies this broker, which expands what it receives as
+        // normalized Entities and renders the subscriber's own format and
+        // join itself: the source is asked for the default form
+        for k in ["format", "join", "joinLevel"] {
             n.remove(k);
         }
         // Table 5.2.14.2-1: the delivery bookkeeping is this broker's own
@@ -931,7 +1063,12 @@ async fn remote_notify_inner(st: &AppState, body: &[u8]) -> ApiResult<Response> 
     };
     // the origin of this notification is the registration its remote
     // subscription was created at
-    let origin_reg_id = ds_remotes(&ds_get(st, &tenant, &own_id).await)
+    let mapping = ds_get(st, &tenant, &own_id).await.ok_or_else(|| {
+        ApiError::from(NgsiError::InternalError(
+            "distributed subscription mapping unreadable".into(),
+        ))
+    })?;
+    let origin_reg_id = ds_remotes(&mapping)
         .into_iter()
         .find(|(_, (_, rid))| rid.as_str() == sid)
         .map(|(reg_id, _)| reg_id);
@@ -992,28 +1129,45 @@ async fn remote_notify_inner(st: &AppState, body: &[u8]) -> ApiResult<Response> 
         // acknowledged; nothing the original Subscription selected
         return Ok(StatusCode::OK.into_response());
     }
-    // 5.8.6 splitEntities=true: the notified Entities are fragments —
-    // retrieve them locally and from all other Context Sources (except the
-    // origin), merge, and re-filter by the local Subscription's conditions.
-    if sub.get("splitEntities").and_then(Value::as_bool) == Some(true) {
-        data = split_merge(st, &tenant, &sub, origin_reg_id.as_deref(), data).await?;
-        if data.is_empty() {
-            // "If there are Entities in the data member of the Notification
-            // copy, the Notification copy shall be forwarded" — none left
-            return Ok(StatusCode::OK.into_response());
-        }
-    }
-    // 5.8.6: forward to the original subscriber under the OWN subscriptionId
+    // 5.8.6: forward to the original subscriber under the OWN subscriptionId.
+    // The source is answered first: with splitEntities the Entities are
+    // fragments, retrieved locally and from every other Context Source and
+    // merged before they are re-filtered, and that work runs after the
+    // acknowledgement, so a slow or failing other source never turns into a
+    // delivery failure (and a retry) at the notifying one.
     let split = sub.get("splitEntities").and_then(Value::as_bool) == Some(true);
+    // The merge holds one of the broker's merge slots, taken before the
+    // source is answered: with none free the notification is not
+    // acknowledged, and the source sends it again after Retry-After.
+    let slot = match split {
+        true => Some(
+            st.split_merges
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::Overloaded(crate::negotiate::RETRY_AFTER_SECONDS))?,
+        ),
+        false => None,
+    };
     let (st2, sub2, t2) = (st.clone(), sub.clone(), tenant.clone());
     crate::spawn(async move {
-        let ctx = crate::notify::sub_context(&st2, &t2, &sub2).await;
-        // split_merge shaped its Entities already
+        let _slot = slot;
         let data = if split {
-            data
+            match split_merge(&st2, &t2, &sub2, origin_reg_id.as_deref(), data).await {
+                // "If there are Entities in the data member of the
+                // Notification copy, the Notification copy shall be
+                // forwarded" — none left
+                Ok(data) if data.is_empty() => return,
+                Ok(data) => data,
+                Err(e) => {
+                    tracing::warn!("splitEntities merge failed, notification dropped: {e}");
+                    return;
+                }
+            }
         } else {
+            let ctx = crate::notify::sub_context(&st2, &t2, &sub2).await;
             project_forwarded(&sub2, data, &ctx)
         };
+        let ctx = crate::notify::sub_context(&st2, &t2, &sub2).await;
         crate::notify::deliver(&st2, &t2, &sub2, data, &ctx).await;
     });
     Ok(StatusCode::OK.into_response())
@@ -1118,6 +1272,116 @@ mod tests {
                 "lastFailure": "2026-01-02T00:00:00Z",
             },
         })
+    }
+
+    /// The copy asks the source for normalized notifications whatever
+    /// format and join the subscriber chose: this broker expands what the
+    /// source sends and renders the subscriber's form itself.
+    #[test]
+    fn a_reduced_copy_asks_for_normalized_notifications() {
+        let st = AppState::new("antares-ds-format".into());
+        let mut sub = sub_doc();
+        if let Some(n) = sub.get_mut("notification").and_then(Value::as_object_mut) {
+            n.insert("format".into(), json!("keyValues"));
+            n.insert("join".into(), json!("inline"));
+            n.insert("joinLevel".into(), json!(2));
+        }
+        let copy = reduced_copy(&st, &sub, &reg_doc(), "urn:x:fmt", &st.loader.core())
+            .expect("a copy the registration covers");
+        for k in ["format", "join", "joinLevel"] {
+            assert!(copy["notification"].get(k).is_none(), "{k}: {copy}");
+        }
+    }
+
+    /// 5.8.1.4: the copy keeps the subscriber's own id selector inside the
+    /// registration's scope instead of widening it to the registered type.
+    #[test]
+    fn a_reduced_copy_keeps_the_subscribers_id() {
+        let st = AppState::new("antares-ds-ids".into());
+        let mut sub = sub_doc();
+        if let Some(o) = sub.as_object_mut() {
+            o.insert(
+                "entities".into(),
+                json!([{"type": format!("{DC}Vehicle"), "id": "urn:ngsi-ld:Vehicle:7"}]),
+            );
+        }
+        let reg = json!({
+            "id": "urn:ngsi-ld:ContextSourceRegistration:r2",
+            "endpoint": "http://source.example.org",
+            "information": [{"entities": [{"type": ["Vehicle"]}], "propertyNames": ["speed"]}],
+        });
+        let copy = reduced_copy(
+            &st,
+            &sub,
+            &reg,
+            "urn:ngsi-ld:Subscription:remote2",
+            &st.loader.core(),
+        )
+        .expect("a copy the registration covers");
+        assert_eq!(
+            copy["entities"],
+            json!([{"type": format!("{DC}Vehicle"), "id": "urn:ngsi-ld:Vehicle:7"}]),
+            "{copy}"
+        );
+        // another Entity than the registration's is not provided there
+        let one = json!({
+            "id": "urn:ngsi-ld:ContextSourceRegistration:r3",
+            "endpoint": "http://source.example.org",
+            "information": [{"entities": [{"type": ["Vehicle"], "id": "urn:ngsi-ld:Vehicle:8"}]}],
+        });
+        assert!(reduced_copy(&st, &sub, &one, "urn:x:r3", &st.loader.core()).is_none());
+    }
+
+    /// A 4.17 selection is kept as written in the copy whatever its form: a
+    /// comma list is one as much as an expression is, and expanded as one
+    /// term it named no type the registration admits, so no copy was sent.
+    #[test]
+    fn a_reduced_copy_keeps_a_type_list_as_written() {
+        let st = AppState::new("antares-ds-list".into());
+        let mut sub = sub_doc();
+        if let Some(o) = sub.as_object_mut() {
+            o.insert("entities".into(), json!([{"type": "Vehicle,Bike"}]));
+        }
+        let reg = json!({
+            "id": "urn:ngsi-ld:ContextSourceRegistration:r4",
+            "endpoint": "http://source.example.org",
+            "information": [{"entities": [{"type": ["Vehicle"]}]}],
+        });
+        let copy = reduced_copy(&st, &sub, &reg, "urn:x:r4", &st.loader.core())
+            .expect("a copy for the listed type the registration covers");
+        assert_eq!(
+            copy["entities"],
+            json!([{"type": "Vehicle,Bike"}]),
+            "{copy}"
+        );
+    }
+
+    /// 5.2.8 keeps a typeless EntityInfo registrable (the IOP fixture
+    /// context-source-registration-exclusive-1 registers one), and the copy
+    /// a source receives still never carries a selector without a type: the
+    /// subscriber's type is kept, the EntityInfo's id narrows it.
+    #[test]
+    fn a_typeless_entity_info_yields_only_typed_selectors() {
+        let st = AppState::new("antares-ds-typeless".into());
+        let mut sub = sub_doc();
+        if let Some(o) = sub.as_object_mut() {
+            o.insert(
+                "entities".into(),
+                json!([{"type": format!("{DC}OffStreetParking")}]),
+            );
+        }
+        let reg = json!({
+            "id": "urn:ngsi-ld:ContextSourceRegistration:r5",
+            "endpoint": "http://source.example.org",
+            "information": [{"entities": [{"id": "urn:ngsi-ld:OffStreetParking:2"}]}],
+        });
+        let copy = reduced_copy(&st, &sub, &reg, "urn:x:r5", &st.loader.core())
+            .expect("a copy for the registered id");
+        assert_eq!(
+            copy["entities"],
+            json!([{"type": format!("{DC}OffStreetParking"), "id": "urn:ngsi-ld:OffStreetParking:2"}]),
+            "{copy}"
+        );
     }
 
     /// a periodic Subscription that watches everything gets no
@@ -1333,7 +1597,7 @@ mod tests {
             .await
             .expect("create");
         on_subscription_created(&st, &t, &sub).await;
-        let csr_id = ds_get(&st, &t, &own).await["csr_sub"]
+        let csr_id = ds_get(&st, &t, &own).await.expect("mapping")["csr_sub"]
             .as_str()
             .expect("csr_sub")
             .to_owned();
@@ -1388,7 +1652,11 @@ mod tests {
             .expect("create");
         on_subscription_created(&st, &t, &looped).await;
         assert!(
-            ds_get(&st, &t, &own).await.get("csr_sub").is_none(),
+            ds_get(&st, &t, &own)
+                .await
+                .expect("mapping")
+                .get("csr_sub")
+                .is_none(),
             "a looped copy must not create the internal Registration Subscription"
         );
         // positive control: a chain naming only OTHER brokers is not a loop
@@ -1408,6 +1676,7 @@ mod tests {
         assert!(
             ds_get(&st, &t, "urn:ngsi-ld:Subscription:chained")
                 .await
+                .expect("mapping")
                 .get("csr_sub")
                 .is_some(),
             "a pass-through chain (A->B->C) must keep the distributed half"
@@ -1439,7 +1708,7 @@ mod tests {
         // nothing at the source
         on_csource_notification(&st, &t, &own, Some("newlyMatching"), &[reg_doc()]).await;
         assert!(
-            ds_remotes(&ds_get(&st, &t, &own).await).is_empty(),
+            ds_remotes(&ds_get(&st, &t, &own).await.expect("mapping")).is_empty(),
             "a local-only Subscription forwards no copy"
         );
         on_subscription_updated(&st, &t, &own).await;
@@ -1460,6 +1729,45 @@ mod tests {
                 .flatten()
                 .is_none(),
             "the mapping document must not survive the flip"
+        );
+    }
+
+    /// 5.8.1.4 noLongerMatching: a registration that cannot delete the
+    /// remote copy still loses its mapping, so a notification the orphaned
+    /// copy keeps sending reaches nobody.
+    #[tokio::test]
+    async fn clause_5_8_1_no_longer_matching_unmaps_a_source_without_delete() {
+        let st = AppState::new("antares-ds-nolonger".into());
+        let t = TenantId::default();
+        let sub = sub_doc();
+        let own = sub["id"].as_str().expect("id").to_owned();
+        st.store
+            .create(&t, Kind::Subscription, &own, sub)
+            .await
+            .expect("create");
+        ds_put(&st, &t, &own, json!({"csr_sub": "urn:csr:nolonger"})).await;
+        let mut reg = reg_doc();
+        reg["operations"] = json!(["createSubscription", "updateSubscription"]);
+        let reg_id = reg["id"].as_str().expect("id").to_owned();
+        assert!(
+            ds_set_remote(
+                &st,
+                &t,
+                &own,
+                &reg_id,
+                Some(json!(["http://source.example.org", "urn:remote:nolonger"]))
+            )
+            .await
+        );
+        inbound_put(&st, "urn:remote:nolonger", &t, &own).await;
+        on_csource_notification(&st, &t, &own, Some("noLongerMatching"), &[reg]).await;
+        assert!(
+            ds_remotes(&ds_get(&st, &t, &own).await.expect("mapping")).is_empty(),
+            "the mapping outlived noLongerMatching"
+        );
+        assert!(
+            inbound_get(&st, "urn:remote:nolonger").await.is_none(),
+            "the inbound key outlived noLongerMatching"
         );
     }
 
@@ -1496,7 +1804,7 @@ mod tests {
             .await,
             "the registration already has a remote subscription"
         );
-        let got = ds_remotes(&ds_get(&st, &t, own).await);
+        let got = ds_remotes(&ds_get(&st, &t, own).await.expect("mapping"));
         assert_eq!(got.len(), 1);
         assert_eq!(
             got[0].1 .1, "urn:remote:1",
@@ -1587,12 +1895,19 @@ mod tests {
                    "remotes": {"urn:reg:1": ["http://s", "urn:remote:1"]}}),
         )
         .await;
-        assert_eq!(ds_remotes(&ds_get(&st, &a, own).await).len(), 1);
+        assert_eq!(
+            ds_remotes(&ds_get(&st, &a, own).await.expect("mapping")).len(),
+            1
+        );
         assert!(
-            ds_remotes(&ds_get(&st, &b, own).await).is_empty(),
+            ds_remotes(&ds_get(&st, &b, own).await.expect("mapping")).is_empty(),
             "another tenant must not read the remote mapping"
         );
-        assert!(ds_get(&st, &b, own).await.get("csr_sub").is_none());
+        assert!(ds_get(&st, &b, own)
+            .await
+            .expect("mapping")
+            .get("csr_sub")
+            .is_none());
         inbound_put(&st, "urn:remote:1", &a, own).await;
         assert_eq!(
             inbound_get(&st, "urn:remote:1").await,
@@ -1798,12 +2113,15 @@ mod tests {
             .await
         );
         assert_eq!(
-            ds_remotes(&ds_get(&st, &t, own).await).len(),
+            ds_remotes(&ds_get(&st, &t, own).await.expect("mapping")).len(),
             2,
             "a second registration's write must not drop the first"
         );
         assert!(ds_set_remote(&st, &t, own, "urn:reg:1", None).await);
-        assert_eq!(ds_remotes(&ds_get(&st, &t, own).await).len(), 1);
+        assert_eq!(
+            ds_remotes(&ds_get(&st, &t, own).await.expect("mapping")).len(),
+            1
+        );
         let _ = st.store.delete(&t, Kind::DistSub, own).await;
         assert!(
             !ds_set_remote(

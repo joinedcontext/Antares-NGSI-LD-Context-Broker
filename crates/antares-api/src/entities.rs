@@ -282,10 +282,13 @@ async fn retrieve_entity_inner(
             ..Default::default()
         };
         // only a loop that suppressed a real forward is abnormal behaviour
-        if !crate::federation::matching_regs(st, &tenant, &spec, &ctx, headers)
-            .await?
-            .is_empty()
-        {
+        let regs = crate::federation::matching_regs(st, &tenant, &spec, &ctx, headers).await?;
+        // TS 104 175 9.7: the Entity is held behind a proxied registration
+        // that leads back here, so nobody on the loop has it to give
+        if local_doc.is_none() && regs.iter().any(|r| r.is_proxy()) {
+            return Ok(crate::federation::loop_508(&tenant));
+        }
+        if !regs.is_empty() {
             warnings.push(crate::federation::warning(
                 199,
                 &crate::federation::alias_for(&st.host_alias, &tenant),
@@ -407,6 +410,7 @@ async fn retrieve_entity_inner(
                     &ctx,
                     &repr,
                     &mut payload,
+                    &doc,
                     *level,
                     &held,
                     &mut { MAX_JOIN_LOOKUPS },
@@ -428,13 +432,12 @@ async fn retrieve_entity_inner(
                     &mut { MAX_JOIN_LOOKUPS },
                 )
                 .await;
-                if !linked.is_empty() {
-                    let mut arr = vec![payload];
-                    for (_, (ldoc, lrepr)) in linked {
-                        arr.push(compact_for(&lrepr, &apply(&ldoc, &lrepr), &ctx));
-                    }
-                    payload = Value::Array(arr);
+                // TS 104 175 7.7.3: always an array, also when nothing is linked
+                let mut arr = vec![payload];
+                for (_, (ldoc, lrepr)) in linked {
+                    arr.push(compact_for(&lrepr, &apply(&ldoc, &lrepr), &ctx));
                 }
+                payload = Value::Array(arr);
                 complete
             }
             _ => true,
@@ -447,10 +450,14 @@ async fn retrieve_entity_inner(
             ));
         }
     }
-    let payload = if accept == Accept::GeoJson {
-        to_geojson_feature(payload, params.get("geometryProperty"))
-    } else {
-        payload
+    // join=flat answers an array (the Entity and the ones it links), which
+    // geo+json serves as a FeatureCollection, one Feature per Entity
+    let payload = match (accept, payload) {
+        (Accept::GeoJson, Value::Array(all)) => {
+            crate::repr::to_geojson_collection(all, params.get("geometryProperty"))
+        }
+        (Accept::GeoJson, one) => to_geojson_feature(one, params.get("geometryProperty")),
+        (_, payload) => payload,
     };
     let mut resp = respond_prefer(StatusCode::OK, payload, &ctx, accept, &tenant, headers);
     attach_warnings(&mut resp, &warnings);
@@ -577,9 +584,14 @@ async fn query_entities_outer(
         geo: named.geo.as_ref(),
     )
     .await?;
-    let Some(map_ref) = single_header(headers, "NGSILD-EntityMap")? else {
+    let link_ref = params.remove(crate::paging::MAP_REF);
+    let map_ref = single_header(headers, "NGSILD-EntityMap")?.or(link_ref);
+    let wanted = params.get("entityMap").map(String::as_str) == Some("true");
+    // An EntityMap fixes a set, not an order: a sorted query pages by its own
+    // keys and gets its map from the inner call.
+    if (map_ref.is_none() && !wanted) || (map_ref.is_none() && params.contains_key("orderBy")) {
         return query_entities_inner(st, &params, headers, &filter).await;
-    };
+    }
     // 5.7.2.4: an unknown parameter and a too-wide query are BadRequestData
     // for this request, whether or not it carries an EntityMap reference —
     // and the paged fetch below walks the whole map, locally and forwarded,
@@ -591,20 +603,38 @@ async fn query_entities_outer(
         )
         .into());
     }
-    let map_id = map_ref.rsplit('/').next().unwrap_or(&map_ref).to_owned();
-    let Some(mut map) = crate::entity_map::map_if_accessible(st, &tenant, headers, &map_id).await
-    else {
-        // 5.5.14: expired or inaccessible → a new EntityMap is created
-        params.insert("entityMap".into(), "true".into());
-        return query_entities_inner(st, &params, headers, &filter).await;
-    };
     let ctx = request_context(&st.loader, headers).await?;
-    // a request that references a live map does not create a new one
-    params.remove("entityMap");
-    let (offset, limit, count) = page_params(st, &params)?;
-    // pagination links carry the ORIGINAL query, never the page's id list
-    let link_params = params.clone();
     let accept = parse_accept_geo(headers)?;
+    let (offset, limit, count) = page_params(st, &params)?;
+    let live = match &map_ref {
+        Some(r) => {
+            let id = r.rsplit('/').next().unwrap_or(r);
+            crate::entity_map::map_if_accessible(st, &tenant, headers, id).await
+        }
+        None => None,
+    };
+    let created = live.is_none();
+    let mut map = match live {
+        Some(map) => map,
+        None => {
+            // asked for, or 5.5.14: expired or inaccessible, so a new
+            // EntityMap is created. Its first page is read from it like
+            // every other, so the pages together are the map once.
+            check_query_params(st, &tenant, headers, &ctx, &params, accept).await?;
+            build_query_map(st, &tenant, headers, &ctx, &params, &filter).await?
+        }
+    };
+    let map_id = map
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    params.remove("entityMap");
+    params.remove("entityMapLifetime");
+    // pagination links carry the ORIGINAL query, never the page's id list,
+    // and the map it is read from
+    let mut link_params = params.clone();
+    link_params.insert(crate::paging::MAP_REF.into(), map_id.clone());
 
     // 5.5.9.3 paged fetch: the map fixes the candidate id set; candidates
     // are fetched (locally + forwarded) chunk by chunk, "filters shall be
@@ -705,6 +735,9 @@ async fn query_entities_outer(
     // still the ones the query built, which is what P5's per-subject map is
     // for.
     let mut resp = query_entities_inner(st, &params, headers, &filter).await?;
+    if created && resp.status() == StatusCode::OK {
+        *resp.status_mut() = StatusCode::CREATED;
+    }
     // "The location of the EntityMap used in the query operation is
     // returned in the response" (6.4.3.2-2)
     if let Ok(v) = format!("/ngsi-ld/v1/entityMaps/{map_id}").parse() {
@@ -717,27 +750,15 @@ async fn query_entities_outer(
     }
     // 6.3.10 links from the original query — the inner call saw offset 0
     // over exactly one page, so it emitted none
-    for (off, rel, cond) in [
-        (offset.saturating_add(limit), "next", more && limit > 0),
-        (offset.saturating_sub(limit.max(1)), "prev", offset > 0),
-    ] {
-        if !cond {
-            continue;
-        }
-        let mut qp: Vec<String> = link_params
-            .iter()
-            .filter(|(k, _)| k.as_str() != "offset")
-            .map(|(k, v)| format!("{k}={}", crate::paging::query_value(v)))
-            .collect();
-        qp.push(format!("offset={off}"));
-        qp.sort(); // deterministic order — the suite string-compares links
-        let ty = match accept {
-            Accept::LdJson => ";type=\"application/ld+json\"",
-            Accept::Json => ";type=\"application/json\"",
-            Accept::GeoJson => ";type=\"application/geo+json\"",
-        };
-        if let Ok(v) = format!("</ngsi-ld/v1/entities?{}>; rel=\"{rel}\"{ty}", qp.join("&")).parse()
-        {
+    for link in crate::paging::page_links(
+        &link_params,
+        "/ngsi-ld/v1/entities",
+        accept,
+        offset,
+        limit,
+        more && limit > 0,
+    ) {
+        if let Ok(v) = link.parse() {
             resp.headers_mut().append(axum::http::header::LINK, v);
         }
     }
@@ -777,39 +798,7 @@ async fn query_entities_inner(
         .map(|q| antares_ql::parse_narrowed_q(q))
         .transpose()?;
     // 5.7.2.4 validation bullets (p.201), in the spec's own order.
-    if params.get("type").map(String::as_str) == Some("*")
-        && params.get("local").map(String::as_str) == Some("false")
-    {
-        return Err(NgsiError::BadRequestData(
-            "type=* implies local and shall not be combined with local=false \
-             (Table 6.4.3.2-1)"
-                .into(),
-        )
-        .into());
-    }
-    if params.contains_key("geometryProperty") && accept != Accept::GeoJson {
-        return Err(NgsiError::BadRequestData(
-            "geometryProperty requires Accept: application/geo+json (5.7.2.4)".into(),
-        )
-        .into());
-    }
-    // "If the ordering parameter is present and the execution of the operation
-    // is not limited to the local scope then BadRequestData" — reinforced by
-    // 4.23.1: "Sort ordering is never applied to distributed operations."
-    // The subject is the EXECUTION: a query nothing federates to runs locally
-    // regardless of `local=true`, which is why this asks would_federate rather
-    // than active (ETSI 019_19 orders without local).
-    crate::paging::check_collation(params)?;
-    if params.contains_key("orderBy")
-        && crate::federation::would_federate(st, &tenant, &ctx, params, headers).await?
-    {
-        return Err(NgsiError::BadRequestData(
-            "orderBy requires local scope — ordering is never applied to \
-             distributed operations (5.7.2.4, 4.23.1)"
-                .into(),
-        )
-        .into());
-    }
+    check_query_params(st, &tenant, headers, &ctx, params, accept).await?;
     if !has_filter {
         return Err(NgsiError::BadRequestData(
             "query needs at least one of type, attrs, q, georel (5.7.2)".into(),
@@ -820,47 +809,22 @@ async fn query_entities_inner(
     let mut repr = parse_repr(params, &ctx)?;
     crate::repr::narrow_repr(&mut repr, filter);
     crate::repr::note_reads(&mut repr, client_params, &ctx)?;
-    let join = parse_join(params)?;
+    let join = check_query_join(params, q_ast.as_ref())?;
     check_linked_projection(&repr, &join)?;
-    // 5.7.2.4: filter conditions using Linked Entity attributes need join,
-    // and their hop depth may not exceed joinLevel ("too deep query")
-    let link_depth = q_ast
-        .as_ref()
-        .map(antares_ql::QNode::max_link_depth)
-        .unwrap_or(0);
-    if link_depth > 0 {
-        match &join {
-            Some((mode, level)) if mode != "@none" => {
-                if link_depth > *level {
-                    return Err(NgsiError::BadRequestData(format!(
-                        "linked attribute query depth {link_depth} exceeds joinLevel {level} \
-                         (5.7.2.4 — too deep query)"
-                    ))
-                    .into());
-                }
-            }
-            _ => {
-                return Err(NgsiError::BadRequestData(
-                    "q references Linked Entity attributes but join is not specified \
-                     (5.7.2.4 — too deep query)"
-                        .into(),
-                )
-                .into());
-            }
-        }
-    }
-    // 5.7.2.4: a syntactically invalid context source filter is 400.
-    if let Some(csf) = params.get("csf") {
-        parse_q(csf)?;
-    }
     // 6.3.17: abnormal distributed-GET outcomes surface as NGSILD-Warning
     let mut warnings: Vec<String> = Vec::new();
     let looped = crate::federation::via_loop(
         headers,
         &crate::federation::alias_for(&st.host_alias, &tenant),
     );
+    // the matches the Context Sources counted but were not read, for the count
+    let mut unread = 0usize;
     let fed = if crate::federation::active(params) && !looped {
-        crate::federation::fed_query(st, &tenant, headers, &ctx, params, &mut warnings).await?
+        let (fed, n) =
+            crate::federation::fed_query_counted(st, &tenant, headers, &ctx, params, &mut warnings)
+                .await?;
+        unread = n;
+        fed
     } else {
         if crate::federation::active(params)
             && looped
@@ -929,17 +893,18 @@ async fn query_entities_inner(
         };
         matches.truncate(p_limit);
         let total = p_offset.saturating_add(total);
-        paginate_pre(st, params, matches, "/ngsi-ld/v1/entities", total)?
+        paginate_pre(st, params, matches, "/ngsi-ld/v1/entities", accept, total)?
     } else if filtered.paged {
         let total = filtered.total.unwrap_or(matches.len());
-        paginate_pre(st, params, matches, "/ngsi-ld/v1/entities", total)?
+        paginate_pre(st, params, matches, "/ngsi-ld/v1/entities", accept, total)?
     } else {
-        paginate(st, params, matches, "/ngsi-ld/v1/entities")?
+        paginate(st, params, matches, "/ngsi-ld/v1/entities", accept)?
     };
     let page = match trimmed {
         true => whole_page(st, &tenant, params, &ctx, &repr, page).await?,
         false => page,
     };
+    let count_hdr = count_hdr.map(|n| n.saturating_add(unread));
     let links = match keyset {
         true => crate::paging::with_next_cursor(
             links,
@@ -954,7 +919,9 @@ async fn query_entities_inner(
         false => links,
     };
 
-    let mut payload: Vec<Value> = page
+    // each rendered Entity beside the one it was rendered from, which the
+    // inline join reads its Relationships off
+    let (rendered_from, mut payload): (Vec<&Value>, Vec<Value>) = page
         .iter()
         .filter_map(|doc| {
             let shaped = apply(doc, &repr);
@@ -962,9 +929,9 @@ async fn query_entities_inner(
             if repr.pick.is_some() && shaped.as_object().is_some_and(|o| o.is_empty()) {
                 return None;
             }
-            Some(compact_for(&repr, &shaped, &ctx))
+            Some((doc, compact_for(&repr, &shaped, &ctx)))
         })
-        .collect();
+        .unzip();
     if let Some((mode, level)) = &join {
         let mut complete = true;
         let held = contained_by(params);
@@ -976,13 +943,14 @@ async fn query_entities_inner(
         let mut budget = MAX_JOIN_LOOKUPS;
         match mode.as_str() {
             "inline" => {
-                for p in &mut payload {
+                for (p, stored) in payload.iter_mut().zip(&rendered_from) {
                     complete &= inline_join_beyond(
                         st,
                         &tenant,
                         &ctx,
                         &repr,
                         p,
+                        stored,
                         *level,
                         &held,
                         &mut budget,
@@ -1047,6 +1015,103 @@ async fn query_entities_inner(
     Ok(resp)
 }
 
+/// 5.7.2.4: the validation bullets of Query Entities that read the request
+/// parameters alone, in the spec's order — shared by GET /entities and
+/// POST /entityOperations/query, so the two bindings refuse alike.
+pub(crate) async fn check_query_params(
+    st: &AppState,
+    tenant: &TenantId,
+    headers: &HeaderMap,
+    ctx: &antares_jsonld::Context,
+    params: &HashMap<String, String>,
+    accept: Accept,
+) -> ApiResult<()> {
+    star_type_local(params)?;
+    if params.contains_key("geometryProperty") && accept != Accept::GeoJson {
+        return Err(NgsiError::BadRequestData(
+            "geometryProperty requires Accept: application/geo+json (5.7.2.4)".into(),
+        )
+        .into());
+    }
+    // "If the ordering parameter is present and the execution of the operation
+    // is not limited to the local scope then BadRequestData" — reinforced by
+    // 4.23.1: "Sort ordering is never applied to distributed operations."
+    // The subject is the EXECUTION: a query nothing federates to runs locally
+    // regardless of `local=true`, which is why this asks would_federate rather
+    // than active (ETSI 019_19 orders without local).
+    // A distance order states its scope: without `local=true` it is refused
+    // whether or not a registration matches (ETSI 019_37_04).
+    crate::paging::check_collation(params)?;
+    let by_distance = params.get("orderBy").is_some_and(|o| o.contains(";dist-"));
+    let local = params.get("local").map(String::as_str) == Some("true");
+    if params.contains_key("orderBy")
+        && ((by_distance && !local)
+            || crate::federation::would_federate(st, tenant, ctx, params, headers).await?)
+    {
+        return Err(NgsiError::BadRequestData(
+            "orderBy requires local scope — ordering is never applied to \
+             distributed operations (5.7.2.4, 4.23.1)"
+                .into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// 5.7.2.4: the join a query asks for, refused when a `q` term reads
+/// Linked Entity attributes deeper than it (or without one); and a
+/// syntactically invalid context source filter.
+pub(crate) fn check_query_join(
+    params: &HashMap<String, String>,
+    q_ast: Option<&antares_ql::QNode>,
+) -> ApiResult<Option<(String, usize)>> {
+    let join = parse_join(params)?;
+    // 5.7.2.4: filter conditions using Linked Entity attributes need join,
+    // and their hop depth may not exceed joinLevel ("too deep query")
+    let link_depth = q_ast.map(antares_ql::QNode::max_link_depth).unwrap_or(0);
+    if link_depth > 0 {
+        match &join {
+            Some((mode, level)) if mode != "@none" => {
+                if link_depth > *level {
+                    return Err(NgsiError::BadRequestData(format!(
+                        "linked attribute query depth {link_depth} exceeds joinLevel {level} \
+                         (5.7.2.4 — too deep query)"
+                    ))
+                    .into());
+                }
+            }
+            _ => {
+                return Err(NgsiError::BadRequestData(
+                    "q references Linked Entity attributes but join is not specified \
+                     (5.7.2.4 — too deep query)"
+                        .into(),
+                )
+                .into());
+            }
+        }
+    }
+    // 5.7.2.4: a syntactically invalid context source filter is 400.
+    if let Some(csf) = params.get("csf") {
+        parse_q(csf)?;
+    }
+    Ok(join)
+}
+
+/// Table 6.4.3.2-1: `type=*` implies local scope and shall not be combined
+/// with `local=false`.
+pub(crate) fn star_type_local(params: &HashMap<String, String>) -> Result<(), NgsiError> {
+    if params.get("type").map(String::as_str) == Some("*")
+        && params.get("local").map(String::as_str) == Some("false")
+    {
+        return Err(NgsiError::BadRequestData(
+            "type=* implies local and shall not be combined with local=false \
+             (Table 6.4.3.2-1)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 5.7.2.4 / 5.7.4.4 / 5.14.4.4 a-e: a query qualifies (is not "too wide")
 /// only with a type selector, an attrs list or q naming at least one
 /// non-system Attribute, a geoquery, or local scope.
@@ -1093,10 +1158,14 @@ pub struct Filtered {
     pub docs: Vec<Value>,
     pub paged: bool,
     pub total: Option<usize>,
-    /// How many documents the store returned, before the evaluator below
-    /// dropped any. With a pushed page that is the size of the SQL page —
-    /// which is what a chunked walk has to step over, since `docs` undercounts
-    /// it whenever idPattern (invisible to the store filter) removed rows.
+    /// How far a chunked walk steps past this page, in the unit its offset
+    /// counts. With a pushed page that is the store rows the SQL page read,
+    /// before the evaluator below dropped any — `docs` undercounts it
+    /// whenever idPattern (invisible to the store filter) removed rows. Where
+    /// the offset counts matches instead (a window or a count the loop
+    /// decides), it is the matches of the page: stepping by the rows read
+    /// there skipped matches, and a window of rows that never match kept the
+    /// walk going forever.
     pub rows: usize,
     /// The store decided the match set and kept only the core members and
     /// [`Pushdown::order_keys`] of each document: enough to order and page
@@ -1269,30 +1338,38 @@ async fn whole_page(
 /// mandatory — IS pushed: the store returns no rows and counts the match set,
 /// which is the same count the scan derives from a materialized one, without
 /// materializing 100 million documents to throw them away.
-fn page_pushdown_allowed(fed_is_empty: bool, params: &HashMap<String, String>) -> bool {
+pub(crate) fn page_pushdown_allowed(fed_is_empty: bool, params: &HashMap<String, String>) -> bool {
     fed_is_empty && !params.contains_key("idPattern") && !params.contains_key("orderBy")
+}
+
+/// Whether a type selector is a 4.17 expression beyond a plain comma list:
+/// `|` and `,` are OR, `;` AND, brackets group, and `*` (Table 6.4.3.2-1)
+/// selects every type. Such a selector is evaluated as written, never
+/// expanded as one term. A reader that splits a plain list itself asks this.
+pub(crate) fn is_type_expression(t: &str) -> bool {
+    t.contains(['|', ';', '(', ')', '*'])
+}
+
+/// Whether a type selector is anything other than one plain type: a 4.17
+/// expression or a comma list. The readers that compare one type IRI ask
+/// this; an expanded IRI that happens to carry one of the characters is
+/// then evaluated as an expression, which only ever widens what they hold.
+pub(crate) fn is_type_selection(t: &str) -> bool {
+    is_type_expression(t) || t.contains(',')
 }
 
 /// Entity Type Selection Language (4.17): `,`/`|` = OR, `(a;b)` = AND.
 /// Table 6.4.3.2-1: `"*"` selects every Entity Type, i.e. no type predicate
 /// at all. Expanding it as a term yields an IRI nothing matches, which is
 /// how `type=*` silently returned an empty array.
-fn type_selection(
+pub(crate) fn type_selection(
     params: &HashMap<String, String>,
     ctx: &antares_jsonld::Context,
 ) -> Option<Vec<Vec<String>>> {
-    params.get("type").filter(|s| *s != "*").map(|s| {
-        s.split([',', '|'])
-            .map(|alt| {
-                alt.trim()
-                    .trim_start_matches('(')
-                    .trim_end_matches(')')
-                    .split(';')
-                    .map(|t| ctx.expand_key(t.trim()))
-                    .collect()
-            })
-            .collect()
-    })
+    params
+        .get("type")
+        .filter(|s| *s != "*")
+        .map(|s| antares_ql::type_selection_groups(s, ctx))
 }
 
 /// The expanded `attrs` list of a query.
@@ -1442,13 +1519,9 @@ pub async fn filter_entities_paged(
         // declares uninterpretable as JSON-LD.
         // the query may be narrowed: every caller parsed its own `q` with
         // `parse_q` before (threat V23)
-        Some(q) => Some(antares_ql::eval::apply_expand_values(
+        Some(q) => Some(crate::repr::value_lists(
             antares_ql::parse_narrowed_q(q)?,
-            antares_ql::eval::expansion_list(
-                params.get("expandValues").map(String::as_str),
-                params.get("jsonKeys").map(String::as_str),
-            )
-            .as_deref(),
+            params,
             ctx,
         )),
         None => None,
@@ -1867,19 +1940,19 @@ pub async fn filter_entities_paged(
                     .saturating_add(out.len())
                     .saturating_add(usize::from(more)),
             ),
+            rows: out.len(),
             docs: out,
             paged: true,
-            rows,
             trimmed,
         });
     }
     if counting.is_some() {
         // the store paged to the end, or answered every row it holds at once
         return Ok(Filtered {
+            rows: out.len(),
             docs: out,
             paged: true,
             total: Some(matched),
-            rows,
             trimmed,
         });
     }
@@ -1920,11 +1993,11 @@ pub async fn delete_entity(
         let cond = crate::policy::Condition::of(&granted);
         // 4.17/5.6.6.4: the type selector gates the target — a registration
         // for a different type must not receive the forwarded delete.
+        // every type the 4.17 selection names: the forward carries the
+        // selector and the Context Source judges it
         let spec = crate::registry::CsrSpec {
             ids: Some(vec![id.clone()]),
-            types: params
-                .get("type")
-                .map(|s| s.split(',').map(|t| ctx.expand_key(t.trim())).collect()),
+            types: type_selection(&params, &ctx).map(|sel| sel.into_iter().flatten().collect()),
             ..Default::default()
         };
         let regs = match crate::federation::write_plan(&st, &tenant, &spec, &ctx, &params, &headers)
@@ -2078,6 +2151,7 @@ async fn purge_locally(
     ctx: &antares_jsonld::Context,
     keep: &Option<Vec<String>>,
     drop: &Option<Vec<String>>,
+    mut purged: Option<&mut std::collections::BTreeSet<String>>,
 ) -> ApiResult<()> {
     let prune = keep.is_some() || drop.is_some();
     let mut offset = 0usize;
@@ -2103,10 +2177,14 @@ async fn purge_locally(
             .iter()
             .filter_map(|d| d["id"].as_str().map(str::to_owned))
             .collect();
+        if let Some(purged) = purged.as_deref_mut() {
+            purged.extend(ids.iter().cloned());
+        }
         let left_the_set = if ids.is_empty() {
             0
         } else if prune {
             let mut changed = 0usize;
+            let ts = now_iso();
             st.store
                 .batch_mutate(tenant, &ids, |_, doc| {
                     let target = antares_store::stored_object(doc)?;
@@ -2124,6 +2202,8 @@ async fn purge_locally(
                         }
                     }
                     if target.len() != before {
+                        // an Attribute delete moves the Entity's modifiedAt
+                        target.insert("modifiedAt".into(), Value::String(ts.clone()));
                         changed = changed.saturating_add(1);
                     }
                     Ok::<(), NgsiError>(())
@@ -2228,16 +2308,7 @@ async fn purge_inner(
     // never sufficient on their own: "it is not possible to purge a set of
     // entities by only specifying desired Entity identifiers". Listing them
     // here is how `DELETE /entities?idPattern=.*` became a tenant wipe.
-    let attrs_qualify = params.get("attrs").is_some_and(|a| {
-        a.split(',')
-            .any(|n| antares_ql::is_non_system_attr(n.trim()))
-    });
     let q_ast = params.get("q").map(|q| parse_q(q)).transpose()?;
-    let q_qualifies = q_ast.as_ref().is_some_and(|ast| {
-        ast.attribute_paths()
-            .iter()
-            .any(|h| antares_ql::is_non_system_attr(h))
-    });
     // 5.6.21.4: Linked Entity retrieval in the projection attributes, or
     // Linked Entity attributes in the filter conditions → BadRequestData.
     if q_ast
@@ -2255,20 +2326,29 @@ async fn purge_inner(
         )
         .into());
     }
+    // Table 6.4.3.2-1, as on the entity query (5.7.2.4)
+    star_type_local(params)?;
     // 5.6.21.4: a syntactically invalid context source filter is
     // BadRequestData.
     if let Some(csf) = params.get("csf") {
         parse_q(csf)?;
     }
-    let has_filter = params.contains_key("type")
-        || attrs_qualify
-        || q_qualifies
-        || params.contains_key("georel")
-        || params.get("local").map(String::as_str) == Some("true");
-    if !has_filter {
+    // Condition b) as the purge states it, a list of Attributes to keep or to
+    // delete, counts beside an explicit `id`: it prunes the Entities named
+    // and deletes none. A keep/drop alone would prune the whole Tenant.
+    let prunes_named = params.contains_key("id")
+        && ["keep", "drop"]
+            .iter()
+            .filter_map(|k| params.get(*k))
+            .any(|l| {
+                l.split(',')
+                    .any(|a| antares_ql::is_non_system_attr(a.trim()))
+            });
+    if !prunes_named && !qualifies_non_wide(params, q_ast.as_ref()) {
         return Err(NgsiError::BadRequestData(
             "purge needs at least one of: type, attrs or q naming a non-system \
-             Attribute, georel, or local=true (5.6.21.4 — too wide query)"
+             Attribute, keep or drop beside id, georel, or local=true \
+             (5.6.21.4 — too wide query)"
                 .into(),
         )
         .into());
@@ -2289,9 +2369,8 @@ async fn purge_inner(
     // loop check come first: 508 Loop Detected is an error status, so the
     // request it answers must not have deleted a page of Entities already.
     let spec = crate::registry::CsrSpec {
-        types: params
-            .get("type")
-            .map(|s| s.split(',').map(|t| ctx.expand_key(t.trim())).collect()),
+        // every type the 4.17 selection names, as for 5.6.6
+        types: type_selection(params, &ctx).map(|sel| sel.into_iter().flatten().collect()),
         ids: params
             .get("id")
             .map(|s| s.split(',').map(str::to_owned).collect()),
@@ -2305,22 +2384,58 @@ async fn purge_inner(
             crate::federation::WritePlan::Answered(r) => return Ok(*r),
             crate::federation::WritePlan::Forward(regs) => regs,
         };
-    purge_locally(st, &tenant, params, &ctx, &keep, &drop).await?;
+    // Which Entities a 207 speaks of (Table 5.2.6.8.2-1 names each by id) is
+    // only asked where a source can fail beside the local half.
+    let mut purged = std::collections::BTreeSet::new();
+    purge_locally(
+        st,
+        &tenant,
+        params,
+        &ctx,
+        &keep,
+        &drop,
+        (!regs.is_empty()).then_some(&mut purged),
+    )
+    .await?;
     if !regs.is_empty() {
         let mut parts = vec![crate::federation::Part::local(204, "purged locally")];
         let ctx_url = crate::federation::ctx_link_url(headers, &ctx.source);
-        let query = forwarded_purge_query(params);
+        let named: Option<Vec<&str>> = params.get("id").map(|s| s.split(',').collect());
         for reg in &regs {
+            // 4.3.6.1: a source is asked for the Entities it registered
+            let mut query = forwarded_purge_query(params);
+            let ids: Vec<String> = match &named {
+                Some(ids) => ids
+                    .iter()
+                    .filter(|i| reg.can_match_id(i))
+                    .map(|i| (*i).to_owned())
+                    .collect(),
+                None => purged
+                    .iter()
+                    .filter(|i| reg.can_match_id(i))
+                    .chain(reg.ent_ids.iter().filter(|i| !purged.contains(*i)))
+                    .cloned()
+                    .collect(),
+            };
+            if named.is_some() {
+                if let Some((_, v)) = query.iter_mut().find(|(k, _)| k == "id") {
+                    *v = ids.join(",");
+                }
+            }
             // 5.6.21.4: matching input data is forwarded only when the
             // registration supports Purge Entity; an unsupported matched
             // registration — any mode — is an error of type Conflict
             // (partial success when other parts succeeded).
             if !reg.supports("purgeEntity") {
-                parts.push(crate::federation::conflict_part("purgeEntity", reg));
+                parts.push(crate::federation::Part {
+                    entities: ids,
+                    ..crate::federation::conflict_part("purgeEntity", reg)
+                });
                 continue;
             }
-            parts.push(
-                crate::federation::forward_part(
+            parts.push(crate::federation::Part {
+                entities: ids,
+                ..crate::federation::forward_part(
                     st,
                     reqwest::Method::DELETE,
                     format!("{}/ngsi-ld/v1/entities", reg.endpoint),
@@ -2331,8 +2446,11 @@ async fn purge_inner(
                     &ctx_url,
                     None,
                 )
-                .await,
-            );
+                .await
+            });
+        }
+        if let Some(local) = parts.first_mut() {
+            local.entities = purged.into_iter().collect();
         }
         return Ok(crate::federation::combine(
             st.profile,
@@ -2419,8 +2537,11 @@ async fn merge_entity_inner(
     apply_common_observed_at(&mut fragment, observed_at);
     let ts = now_iso();
 
+    // 5.6.17.4: the ?type selector narrows the Context Sources as it
+    // narrows the local target, as for 5.6.6
     let spec = crate::registry::CsrSpec {
         ids: Some(vec![id.to_owned()]),
+        types: type_selection(params, &parsed.ctx).map(|sel| sel.into_iter().flatten().collect()),
         ..Default::default()
     };
     let regs = match crate::federation::write_plan(st, &tenant, &spec, &parsed.ctx, params, headers)
@@ -2482,7 +2603,10 @@ async fn merge_entity_inner(
             crate::history::settle(id, matches!(res, Some(Ok(()))));
             parts.push(match res {
                 Some(Ok(())) => crate::federation::Part::local(204, "merged locally"),
-                _ => crate::federation::Part::local(404, format!("entity {id} not found locally")),
+                Some(Err(e)) => crate::federation::Part::local_error(&e),
+                None => {
+                    crate::federation::Part::local(404, format!("entity {id} not found locally"))
+                }
             });
         }
         let ctx_url = crate::federation::ctx_link_url(headers, &parsed.ctx.source);
@@ -2735,15 +2859,7 @@ impl KeptTypes<'_> {
     /// value). 10.2.9.4: a LanguageProperty sent "as a string" updates the
     /// key of the common language tag, so without `lang` there is no key.
     fn simplified_as(&self, iri: &str, stored: &str, v: &Value) -> Result<Value, NgsiError> {
-        let member = match stored {
-            "Relationship" => "object",
-            "ListProperty" => "valueList",
-            "ListRelationship" => "objectList",
-            "LanguageProperty" => "languageMap",
-            "VocabProperty" => "vocab",
-            "JsonProperty" => "json",
-            _ => "value",
-        };
+        let member = crate::repr::value_member(stored);
         let self_described = matches!(
             stored,
             "LanguageProperty" | "VocabProperty" | "JsonProperty"
@@ -2780,6 +2896,17 @@ pub fn merge_into(doc: &mut Value, fragment: &Value, ts: &str) {
 /// 5.6.9 Update (5.6.3 per Entity): as [`merge_into`], but an instance the
 /// fragment names replaces the stored one whole (its `createdAt` kept), so a
 /// member the update leaves out (`unitCode`) is gone, never merged over.
+/// 4.22: `expiresAt` in a Fragment sets the Entity's storage expiry (5.2.4,
+/// not in the read-only Table 5.2.2-1); an NGSI-LD Null removes it (5.5.12).
+/// It is an Entity member, never an Attribute.
+pub(crate) fn set_expires_at(target: &mut Map<String, Value>, v: &Value) {
+    if is_ngsi_null(v) {
+        target.remove("expiresAt");
+    } else {
+        target.insert("expiresAt".into(), v.clone());
+    }
+}
+
 pub fn update_into(doc: &mut Value, fragment: &Value, ts: &str) {
     merge_with(doc, fragment, ts, true);
 }
@@ -2825,13 +2952,7 @@ fn merge_with(doc: &mut Value, fragment: &Value, ts: &str, replace: bool) {
             // an NGSI-LD Null removes it (5.5.12). Without this arm it fell
             // through to the attribute path, where a bare string has no
             // instances and the member was silently dropped.
-            "expiresAt" => {
-                if is_ngsi_null(v) {
-                    target.remove("expiresAt");
-                } else {
-                    target.insert("expiresAt".into(), v.clone());
-                }
-            }
+            "expiresAt" => set_expires_at(target, v),
             _ => {
                 let frag_instances = v.as_array().cloned().unwrap_or_default();
                 let mut cur: Vec<Value> = target
@@ -2872,12 +2993,12 @@ fn merge_with(doc: &mut Value, fragment: &Value, ts: &str, replace: bool) {
                             }
                         }
                         (false, None) => {
-                            let mut ni = fi.clone();
-                            if let Some(o) = ni.as_object_mut() {
-                                o.insert("createdAt".into(), Value::String(ts.to_owned()));
-                                o.insert("modifiedAt".into(), Value::String(ts.to_owned()));
+                            // a new instance, its sub-Attributes stamped too (4.8)
+                            let mut ni = Value::Array(vec![fi]);
+                            crate::stamp::stamp_instances(&mut ni, ts);
+                            if let Value::Array(ni) = ni {
+                                cur.extend(ni);
                             }
-                            cur.push(ni);
                         }
                     }
                 }
@@ -2931,6 +3052,11 @@ fn merge_instance(target: &mut Value, frag: &Value, ts: &str) {
             // 5.5.12: the merge goes "into JSON objects representing a
             // Property value" — RFC 7396 with the NGSI-LD Null as removal.
             merge_value_object(cur, patch);
+        } else if v.is_array() && !antares_jsonld::RESERVED_MEMBERS.contains(&k.as_str()) {
+            // a sub-Attribute the merge brings is stamped like any other (4.8)
+            let mut sub = v.clone();
+            crate::stamp::stamp_instances(&mut sub, ts);
+            t.insert(k.clone(), sub);
         } else {
             t.insert(k.clone(), v.clone());
         }
@@ -3009,8 +3135,14 @@ pub async fn replace_entity(
             // An Entity the engine's condition does not select is
             // not found, before the body is read, as an absent target is
             .filter(|d| cond.as_ref().is_none_or(|c| c.holds(d)));
+        // the same selector narrows the Context Sources the replace goes to
+        let spec = crate::registry::CsrSpec {
+            ids: Some(vec![id.clone()]),
+            types: type_selection(&params, &ctx0).map(|sel| sel.into_iter().flatten().collect()),
+            ..Default::default()
+        };
         let regs =
-            match crate::federation::write_plan_for_id(&st, &tenant, &id, &ctx0, &params, &headers)
+            match crate::federation::write_plan(&st, &tenant, &spec, &ctx0, &params, &headers)
                 .await?
             {
                 crate::federation::WritePlan::Answered(r) => return Ok(*r),
@@ -3110,7 +3242,8 @@ pub async fn replace_entity(
                     Some(Ok(())) => {
                         parts.push(crate::federation::Part::local(204, "replaced locally"))
                     }
-                    _ => parts.push(gone),
+                    Some(Err(e)) => parts.push(crate::federation::Part::local_error(&e)),
+                    None => parts.push(gone),
                 }
             }
         }
@@ -3197,7 +3330,20 @@ async fn retrieve_attr_inner(
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
     let tenant = tenant_from(headers)?;
-    check_params(params, &["options", "format", "lang", "datasetId", "local"])?;
+    // Tables 7.5.3.1-1 and 7.6.3.1-1 of TS 104 176: the bare value has no
+    // Relationship left to inline a Linked Entity into
+    let mut known = vec!["options", "format", "lang", "datasetId", "local", "type"];
+    if !value_only {
+        known.extend(["join", "joinLevel", "containedBy"]);
+    }
+    check_params(params, &known)?;
+    let join = parse_join(params)?;
+    if join.as_ref().is_some_and(|(mode, _)| mode != "inline") {
+        return Err(NgsiError::BadRequestData(
+            "join on an Attribute is inline or @none (TS 104 176 7.5.3.1)".into(),
+        )
+        .into());
+    }
     let ctx = request_context(&st.loader, headers).await?;
     let filter = gate!(
         st, &tenant, headers, "5.7.1",
@@ -3207,6 +3353,9 @@ async fn retrieve_attr_inner(
     .await?;
     let mut repr = parse_repr(params, &ctx)?;
     crate::repr::narrow_repr(&mut repr, &filter);
+    // TS 104 175 10.4.4.4: the default instance when no datasetId is given
+    repr.dataset_id
+        .get_or_insert_with(|| vec!["@none".to_owned()]);
     antares_model::EntityId::new(id)?;
     antares_model::check_attr_name(attr)?;
     let doc = st
@@ -3219,6 +3368,12 @@ async fn retrieve_attr_inner(
     // answers it, whatever the Attribute's own visibility.
     if !crate::repr::policy_admits(st, &tenant, &ctx, repr.policy_reach.as_deref(), &doc).await {
         return Err(NgsiError::ResourceNotFound(format!("entity {id} not found")).into());
+    }
+    if !crate::negotiate::matches_type_param(&doc, params, &ctx) {
+        return Err(NgsiError::ResourceNotFound(format!(
+            "entity {id} does not match the type selector"
+        ))
+        .into());
     }
     let attr_iri = antares_jsonld::expand_attr_name(attr, &ctx)?;
     // One answer for an Attribute the Entity lacks and one the narrowing
@@ -3233,7 +3388,23 @@ async fn retrieve_attr_inner(
         attr_iri.clone(): node.clone(),
     });
     let shaped = crate::repr::apply(&mini, &repr);
-    let compacted = compact_for(&repr, &shaped, &ctx);
+    let mut compacted = compact_for(&repr, &shaped, &ctx);
+    let mut complete = true;
+    if let Some((_, level)) = join {
+        complete = inline_join_beyond(
+            st,
+            &tenant,
+            &ctx,
+            &repr,
+            &mut compacted,
+            &mini,
+            level,
+            &contained_by(params),
+            &mut { MAX_JOIN_LOOKUPS },
+            crate::federation::active(params).then_some(headers),
+        )
+        .await;
+    }
     let key = ctx.compact_iri(&attr_iri);
     let member = compacted.get(&key).cloned().ok_or_else(lacks)?;
     let body = if value_only {
@@ -3261,6 +3432,16 @@ async fn retrieve_attr_inner(
     };
     let accept = parse_accept(headers)?;
     let mut resp = respond(StatusCode::OK, body, &ctx, accept, &tenant);
+    if !complete {
+        attach_warnings(
+            &mut resp,
+            &[crate::federation::warning(
+                199,
+                &crate::federation::alias_for(&st.host_alias, &tenant),
+                "the linked entity retrieval was truncated",
+            )],
+        );
+    }
     filter.mark(&st.host_alias, resp.headers_mut());
     Ok(resp)
 }
@@ -3270,10 +3451,9 @@ async fn retrieve_attr_inner(
 /// registrations supporting createEntityMapQueryEntity and merge each
 /// returned EntityMap (ids → registration id, linkedMaps → remote map id);
 /// store the local EntityMap and return it.
-/// Known ceiling: the local candidate ids are the first max_limit matches —
-/// the query is paged into the store instead of materializing every matching
-/// Entity document, so one request cannot pull a whole tenant into memory.
-/// Raise the cap if local candidate sets outgrow it.
+/// The local candidate ids are read page by page from the store, never the
+/// whole match set at once, and at most max_limit of them fit a map: a query
+/// matching more is refused (TooManyResults) rather than stored cut.
 pub(crate) async fn build_query_map(
     st: &AppState,
     tenant: &TenantId,
@@ -3328,7 +3508,7 @@ pub(crate) async fn build_query_map(
     // every Entity the rest of the filter matched.
     let mut emap = Map::new();
     let mut offset = 0usize;
-    while emap.len() < st.max_limit {
+    loop {
         let batch = filter_entities_paged(
             st,
             tenant,
@@ -3344,10 +3524,11 @@ pub(crate) async fn build_query_map(
         )
         .await?;
         for d in &batch.docs {
-            if emap.len() == st.max_limit {
-                break;
-            }
             if let Some(id) = d.get("id").and_then(Value::as_str) {
+                // one past the cap is enough to know the map cannot hold it
+                if emap.len() == st.max_limit && !emap.contains_key(id) {
+                    return Err(crate::entity_map::map_too_wide(st.max_limit).into());
+                }
                 // "@none" refers to an Entity held locally (5.2.39)
                 emap.insert(id.to_owned(), json!(["@none"]));
             }
@@ -3762,9 +3943,9 @@ mod clause_4_5_23_bounds {
         assert_eq!(arr.len(), 2, "no other entity is in the array: {arr:?}");
     }
 
-    /// 4.5.23.1: a cyclic graph at a high joinLevel shall not cascade — the
-    /// walk stops at entities it already resolved and says so with an
-    /// NGSILD-Warning (6.3.17) instead of expanding fan-out^joinLevel.
+    /// 4.5.23.1: a cyclic graph at a high joinLevel shall not cascade: an
+    /// Entity the walk already met stays a plain reference instead of
+    /// expanding fan-out^joinLevel.
     #[tokio::test]
     async fn cyclic_inline_join_stops_instead_of_cascading() {
         let app = app();
@@ -3791,16 +3972,16 @@ mod clause_4_5_23_bounds {
         )
         .await;
         assert_eq!(parts.status, StatusCode::OK);
-        // 3^9 embeddings if the walk is unbounded; a handful if it is not
-        let embedded = body.to_string().matches("urn:ngsi-ld:Cyc:").count();
-        assert!(
-            embedded < 64,
-            "the cyclic walk cascaded: {embedded} entity references embedded"
-        );
-        assert!(
-            parts.headers.get("NGSILD-Warning").is_some(),
-            "a truncated Linked Entity Retrieval must be reported (6.3.17)"
-        );
+        // TS 104 175 10.4.2: B and C are embedded once each, the root never;
+        // every other link is a plain reference. Nothing is missing from the
+        // answer, so it carries no warning.
+        let text = body.to_string();
+        assert_eq!(text.matches(r#""entity":"#).count(), 2, "{body}");
+        for id in ids {
+            let whole = format!(r#""id":"{id}""#);
+            assert_eq!(text.matches(&whole).count(), 1, "{id}: {body}");
+        }
+        assert!(parts.headers.get("NGSILD-Warning").is_none());
     }
 
     /// 4.5.23.1: joinLevel bounds the depth, not the width — one retrieval
@@ -3830,6 +4011,7 @@ mod clause_4_5_23_bounds {
             &ctx,
             &crate::repr::Repr::default(),
             &mut compacted,
+            &Value::Null,
             1,
         )
         .await;
@@ -4371,6 +4553,75 @@ mod clause_5_6_1_and_5_6_21 {
                 .await
                 .expect("clean");
         }
+    }
+
+    /// 5.6.21.4 under a scopeQ, which the store narrows but cannot decide:
+    /// the window it is walked in counts matches, so the walk steps in
+    /// matches too. Stepping by the store rows read skipped every match past
+    /// the first window and, with a full window of non-matching rows behind
+    /// it, never stopped.
+    #[tokio::test]
+    async fn purge_with_scope_q_deletes_every_match_past_the_first_window() {
+        let st = AppState::new("antares-test".into());
+        let tenant = TenantId::default();
+        for i in 0..900usize {
+            let id = format!("urn:ngsi-ld:Purge:{i:05}");
+            let mut doc = json!({"id": &id,
+                "type": ["https://uri.etsi.org/ngsi-ld/default-context/Purge"]});
+            if i < 700 {
+                doc["scope"] = json!(["/a"]);
+            }
+            st.store
+                .upsert(&tenant, Kind::Entity, &id, doc)
+                .await
+                .expect("seed");
+        }
+        let resp = purge_inner(
+            &st,
+            &purge_params(&[("type", "Purge"), ("scopeQ", "/a")]),
+            &HeaderMap::new(),
+        )
+        .await
+        .expect("purge");
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let left = st.store.list(&tenant, Kind::Entity).await.expect("list");
+        let scoped = left.iter().filter(|d| d.get("scope").is_some()).count();
+        assert_eq!(scoped, 0, "{scoped} scoped matches survived the purge");
+        assert_eq!(left.len(), 200, "an Entity outside the scope was purged");
+    }
+
+    /// The same walk ends when nothing matches: a full window of rows the
+    /// scopeQ refuses is no match to step over. Run on a thread of its own,
+    /// so a walk that never yields fails the test instead of hanging it.
+    #[test]
+    fn purge_with_scope_q_matching_nothing_terminates() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let left = rt.block_on(async {
+                let st = AppState::new("antares-test".into());
+                let tenant = TenantId::default();
+                seed(&st, &tenant, PURGE_CHUNK + 1).await;
+                let params = purge_params(&[("type", "Purge"), ("scopeQ", "/none")]);
+                let resp = purge_inner(&st, &params, &HeaderMap::new())
+                    .await
+                    .expect("purge");
+                assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+                st.store
+                    .list(&tenant, Kind::Entity)
+                    .await
+                    .expect("list")
+                    .len()
+            });
+            let _ = tx.send(left);
+        });
+        let left = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the purge walk ended");
+        assert_eq!(left, PURGE_CHUNK + 1, "nothing matched, nothing is purged");
     }
 
     /// The same walk terminates: a chunk the store did not page IS the whole

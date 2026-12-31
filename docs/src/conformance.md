@@ -75,7 +75,19 @@ in `TP/` — that directory is run against other brokers in interoperability
 campaigns, so every file in it has to assert a SHALL the spec text carries.
 Those tests live in `ngsi-ld-test-suite/AntaresSpecificTests/` instead, and
 each says in its own documentation that it is an Antares decision rather
-than a CIM 009 requirement, with the reason the behaviour exists.
+than a CIM 009 requirement, with the reason the behaviour exists. Every
+cell runs them as an eleventh suite, on their own row and outside the
+ETSI totals above:
+
+| suite | test cases |
+|---|---|
+| AntaresSpecific | 14 |
+
+`policy_engine.robot` is the exception: it needs a broker built with the
+reference policy engine, so the examples workflow runs it and the cells do
+not (`ANTARES_SPECIFIC_ELSEWHERE` in `dev/etsi-suites.sh`). Every other
+`.robot` file in the folder runs in every cell; the runners refuse a
+subfolder or a stray `.robot` directory no step runs.
 
 ## The matrix
 
@@ -149,6 +161,139 @@ cd ngsi-ld-test-suite && robot --variable url:http://localhost:9377/ngsi-ld/v1 \
   --outputdir /tmp/robot-566 TP/NGSI-LD/ContextInformation/Provision/Entities/DeleteEntity/566_01.robot
 ```
 
+## Two suites
+
+Every cell runs the ETSI test suite twice, from two copies:
+
+| copy | where | what it is | gate |
+|---|---|---|---|
+| ours | `ngsi-ld-test-suite/` | ETSI-derived and maintained here: TPs proven wrong against the clause text are fixed (`ngsi-ld-test-suite/testsuite-doubts.md`, [the defect list](#suite-and-spec-defects)), additions cover what the official set leaves untested, plus the IOP tree and `AntaresSpecificTests/` | every case green |
+| official | not in this repository | ETSI's suite as published, `https://forge.etsi.org/rep/data/ngsi-ld-test-suite.git`, branch `develop` | a baseline of known failures |
+
+The official copy is never stored here. A CI run downloads `develop` once,
+in up to three tries, and hands that copy to every cell; the copy of the
+last run is cached for a day on which forge does not answer. Each cell
+clones it (locally: `develop` from forge, or `ETSI_REF`, a branch, tag or
+commit) into a temporary directory with `dev/etsi-upstream.sh`, builds a venv there from that copy's own
+`requirements.txt`, runs it and deletes both. Both copies' venvs are built
+the same way: pip 26.3 with a seven-day release cooldown
+(`--uploaded-prior-to P7D`), so no package younger than a week is
+installed; our `.venv` from before that rule is rebuilt once. The broker
+URL, the callback host the mocks bind and the five IOP broker URLs reach the
+clone as `robot --variable`, the values our copy gets by rewriting its
+`variables.py`. One thing in the clone is edited: the URL of its own
+`@context` files. forge marks them `must-revalidate` after 60 seconds, so
+the broker reads them again all through a run, and each answer slower than
+its 10-second fetch limit failed a case with `LdContextNotAvailable`. The
+pipeline serves the same files from the clone on port 8078, as it does for
+our copy. The MQTT cases start their own mosquitto on a published port.
+The robot directories come from the clone itself (every
+`TP/NGSI-LD/*/*`, every `*_TP` tree), so an upstream reorganisation needs
+no runner change. The results record what ran in `etsi-upstream.txt`
+(url, ref, commit, commit date), and the summary and the report page say
+"ETSI suite develop @ <commit>, <date>".
+
+The clone is code this repository does not control, so CI runs it in its
+own job beside each cell (`etsi-upstream-cell` in `etsi-matrix.yml`): the
+same image artifact and store, a read-only token, no secrets in its
+environment and a checkout without persisted credentials. Locally the
+clone is data until the runner starts it; fetching executes nothing.
+
+### The baseline
+
+The official copy passes completely on Antares at develop `dd9ef7e0`
+(2026-12-30): 1934/1934 in a native cell, 1922/1922 in `wasm-file`. But
+`develop` moves, so its gate is relative. `conformance/etsi-baseline/<cell>.txt`
+names the upstream commit it was made at and every TP that failed there,
+one per line with a reason:
+
+| reason | meaning |
+|---|---|
+| `our-bug` | a broker defect, kept until it is fixed |
+| `suite-bug` | the ETSI test is wrong; the note links the `testsuite-doubts.md` entry or the upstream issue |
+| `newer-spec` | the TP tests a feature beyond CIM 009 V1.9.1 |
+| `env` | a limitation of this harness, not of the broker or the test |
+
+`dev/etsi-baseline.py check` judges a run against it, using the list of
+files changed upstream between the baseline commit and the run's commit
+(`upstream-changed.txt`, from the same blob-less clone):
+
+- red: a TP that fails now, is not in the baseline and whose `.robot` file
+  is unchanged upstream. It passed at the baseline commit, so the broker
+  broke it.
+- red: a baseline TP that passes now. The baseline only shrinks; delete
+  the line.
+- red: a robot run that left no `output.xml`.
+- reported, not gated: a failing TP whose file is new or changed upstream
+  ("upstream change, review and baseline"), and a baseline TP the run did
+  not execute.
+- reported, not gated: every new failure, when any file outside the test
+  trees (`TP/`, `*_TP/`) changed upstream since the baseline commit
+  ("upstream change outside TP/, review and re-baseline"). A resource,
+  data file, library, requirement or context can break a TP whose
+  `.robot` file is untouched, so no new failure can be pinned on the
+  broker until the baseline is moved. Markdown files do not count. A
+  baseline TP that passes still gates.
+
+The status lands in `baseline-status.txt`: `PASS`, `FAIL`, `SKIPPED`
+(forge unreachable: the official copy did not run, our copy still gates),
+`NOBASELINE` (no file for the cell yet: failures reported, nothing gated)
+or `STALE` (the baseline commit is gone upstream: re-baseline). To take a
+new baseline, or to move one to a newer commit after reviewing what
+changed:
+
+```bash
+dev/etsi-baseline.py write results/postgres-etsi conformance/etsi-baseline/postgres.txt
+```
+
+It keeps the reason and note of every TP already listed and writes
+`our-bug  unclassified` for a new one, which is then classified by hand.
+It refuses a run in which a robot invocation left no `output.xml`.
+
+A cell without a baseline reports `NOBASELINE` and gates nothing. Its
+baseline comes from its first full CI run, not from a local one, so it is
+taken on the runner, image and store the gate later judges:
+
+1. Dispatch the full preset on `dev` (Actions, `full`, Run workflow,
+   release empty) and let the matrix finish.
+2. Download the run's bundle, which holds one `ETSI-upstream-cell-<cell>/`
+   per cell with its `tp-status.csv` and `etsi-upstream.txt`:
+
+   ```bash
+   gh run download <run-id> -n ETSI-matrix-results -D /tmp/etsi-full
+   for cell in memory file timescale postgres-nats timescale-nats wasm-file; do
+     dev/etsi-baseline.py write "/tmp/etsi-full/ETSI-upstream-cell-$cell" \
+       "conformance/etsi-baseline/$cell.txt"
+   done
+   ```
+
+   A cell whose `etsi-upstream.txt` says `skipped` (forge was unreachable)
+   has nothing to write; take it from the next run.
+3. Classify every `our-bug  unclassified` line: keep `our-bug` for a
+   broker defect, or give `suite-bug`, `newer-spec` or `env` with the
+   note that justifies it. When unsure, `our-bug` with a one-line note.
+4. Commit each cell's file on its own, naming the upstream commit it was
+   taken at. From the next run on, that cell gates.
+
+`postgres` takes its baseline from a local run (`TESTSUITE=both
+STORE=postgres`) when one is made first, and from the same bundle
+otherwise. Cells differ on purpose (`wasm-file` runs without MQTT, the `-nats` cells
+on a rolling fleet), so one cell's file is never copied to another.
+
+### Running both locally
+
+```bash
+TESTSUITE=both STORE=postgres dev/etsi-local.sh          # workspace tests, then both copies
+TESTSUITE=etsi STORE=postgres SKIP_BUILD=1 STOP_ON_ERROR=0 dev/etsi-pipeline.sh
+TESTSUITE=etsi ETSI_REF=f818272e STORE=file SKIP_BUILD=1 dev/etsi-pipeline.sh   # an older upstream commit
+```
+
+`TESTSUITE` is `ours` when unset, so every existing command runs our copy
+alone, as before. The official copy writes to `ETSI_RESULTS_DIR` (default
+`results/<store>-etsi`, `results/cells/ETSI-upstream-cell-<store>` under
+`dev/etsi-local.sh`), runs through even when `STOP_ON_ERROR=1` stops ours
+(`ETSI_STOP_ON_ERROR`), and `SUITES` filters it by the same substrings.
+
 ## Suite and spec defects
 
 A red TP is proven against the clause text before any broker change. When
@@ -170,10 +315,10 @@ carries the fix. The current list:
 | 10 | spec | 4.5.19.0's unbounded period count contradicts the aggregation fixtures |
 | 11 | spec | Annex B maps `attributeCount`/`attributeDetails` to bare terms |
 | 13 | spec | TS 104 175 Table 5.2.6.5.2-1 calls `timeInterval` not applicable to CSR subscriptions; 12.4.2.4/12.4.7 define periodic CSR notification |
-| 14 | spec | TS 104 176 clause 5 answers a successful HEAD with 204, its 7.x GET/HEAD tables with 200 (Antares: 200) |
+| 14 | spec | TS 104 176 clause 5 answers a successful HEAD with 204, its 7.x GET/HEAD tables with 200 (Antares: 204) |
 | 15 | suite | 020_17 to 020_20 delete an Attribute of an Entity held only as a temporal evolution; 5.6.5.4 answers 404 |
 | 16 | suite | 020_19 and 020_20 expect a deleted scope as `[]`; 4.18 makes it `urn:ngsi-ld:null` |
-| 17 | spec | TS 104 176 answers Create and Clone Snapshot with 202, CIM 009 with 201, and names no version a client can prefer (Antares: 201) |
+| 17 | spec | TS 104 176 answers Create and Clone Snapshot with 202, CIM 009 with 201, and names no version a client can prefer (Antares: 202) |
 | 18 | suite | 021_08 expects temporal instances that fail `q`; 5.7.4.4 keeps only those that meet it |
 | 19 | suite | 037_11 and 041_03 query without Accept and expect ld+json pagination Links; 6.3.10 types them after the response |
 | 20 | suite | 051_04_01 expects 400 for an unknown @context id with `reload=true`; 5.13.5.4 raises ResourceNotFound first |
@@ -181,10 +326,11 @@ carries the fix. The current list:
 | 22 | suite | 046_22_08 reads a deleted three-instance Attribute as one object; 5.8.6 tombstones each instance with its datasetId |
 | 23 | suite | 046_05 percent-encodes the q of a Subscription body; Table 5.2.12-1 makes it a JSON string read as written |
 | 24 | spec | TS 104 176 9.4.3.1 and 9.4.3.2 carry each other's headings: Create Context Source Registration Subscription is headed GET/HEAD, Query is headed POST; Antares serves POST for create, GET for query |
-| 25 | suite | 054_02_02 and 056_02_02 expect 400 for PUT and PATCH on /entities; TS 104 176 6.3.2 raises 405 for a recognized but unsupported verb |
+| 25 | suite | 054_02_02 and 056_02_02 expect 400 for PUT and PATCH on /entities; TS 104 176 6.3.2 raises 405 for a recognized but unsupported verb; resolved on develop `373b4bc3` |
 | 26 | suite | 003_06_01 and 003_08_01 expect 207 for a batch whose Content-Type and @context disagree; TS 104 176 6.2.4 raises one BadRequestData error response |
 | 27 | suite | the 047 TPs take the initial csource notification TS 104 175 12.4.7 mandates for the one a registration triggers |
 | 28 | suite | integration/all-fixes TPs that over-specify: Link whitespace, `langProperties`, jsonKeys on a JsonProperty, `pick` only in a forward stub, a lastN page above the configured limit |
+| 29 | suite | develop `373b4bc3` asserts what the TS 104 175 family does not state: `langProperties`, `(A\|B)` as a type selection, a wrapped partial-update fragment, 400 for a distance order without `local=true`, a bare Null in `objectList` |
 
 Filing is manual; each entry carries the clause quotation and the
 proposed fix so it can be pasted into the ETSI tracker as is.

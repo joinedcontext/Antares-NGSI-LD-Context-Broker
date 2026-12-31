@@ -62,6 +62,7 @@ pub(super) async fn query_temporal_outer(
     // second temporal query per map-using request, same shape as the entity
     // query's filter re-run.
     let mut matching: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let id_headers = ids_shown(headers);
     for chunk in candidates.chunks(st.max_limit.max(1)) {
         let mut eff = params.clone();
         for k in ["limit", "offset", "count"] {
@@ -69,16 +70,20 @@ pub(super) async fn query_temporal_outer(
         }
         eff.insert("limit".into(), st.max_limit.to_string());
         eff.insert("id".into(), chunk.join(","));
-        let resp = query_temporal_inner(st, &eff, headers, &filter).await?;
+        show_ids(&mut eff);
+        let resp = query_temporal_inner(st, &eff, &id_headers, &filter).await?;
         let bytes = axum::body::to_bytes(resp.into_body(), st.max_answer_bytes)
             .await
             .map_err(|_| NgsiError::TooManyResults(crate::bounds::ANSWER_TOO_LARGE.into()))?;
+        // an unreadable recheck must fail, never read as "nothing matches":
+        // that would prune every local entry from the stored map (5.5.14)
+        let answer: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| NgsiError::InternalError("temporal map recheck parse".into()))?;
+        let rows = answer
+            .as_array()
+            .ok_or_else(|| NgsiError::InternalError("temporal map recheck answer".into()))?;
         matching.extend(
-            serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default()
-                .iter()
+            rows.iter()
                 .filter_map(|d| d.get("id").and_then(Value::as_str).map(str::to_owned)),
         );
     }
@@ -124,6 +129,56 @@ pub(super) async fn query_temporal_outer(
     Ok(resp)
 }
 
+/// The EntityMap walks above read the matching Entities' ids off a rendered
+/// answer, so it has to show them: a `pick` without `id` or an `omit=id`
+/// rendered Entities with none, and the walk read the map as empty. `id`
+/// is added to `pick` and taken out of `omit`; every other term stays,
+/// since `pick`'s and `omit`'s Attributes decide which Entities the window
+/// keeps.
+fn show_ids(params: &mut HashMap<String, String>) {
+    if let Some(pick) = params.get_mut("pick") {
+        if !top_level_terms(pick).contains(&"id") {
+            *pick = format!("id,{pick}");
+        }
+    }
+    if let Some(omit) = params.get("omit") {
+        let rest: Vec<&str> = top_level_terms(omit)
+            .into_iter()
+            .filter(|t| *t != "id")
+            .collect();
+        if rest.is_empty() {
+            params.remove("omit");
+        } else {
+            let rest = rest.join(",");
+            params.insert("omit".into(), rest);
+        }
+    }
+}
+
+/// The terms of a 4.21 projection outside any `{…}`, trimmed. 4.21 writes
+/// the disjunction as `,` or `|` (`orOp`), and `parse_projection` splits on
+/// both: split here on `,` alone, `pick=id|speed` was one term, gained a
+/// second `id` and was refused as a duplicate member.
+fn top_level_terms(projection: &str) -> Vec<&str> {
+    crate::repr::split_top(projection)
+        .unwrap_or_else(|| vec![projection])
+        .into_iter()
+        .map(str::trim)
+        .collect()
+}
+
+/// The request's headers with the answer asked for as plain JSON, whose
+/// Entities carry their `id` at the top: a GeoJSON FeatureCollection is no
+/// array, and the walk read it as no Entity at all.
+fn ids_shown(headers: &HeaderMap) -> HeaderMap {
+    let mut h = headers.clone();
+    h.insert(
+        axum::http::header::ACCEPT,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    h
+}
+
 /// The 5.7.4.4 preconditions of a temporal query, before any store is
 /// touched: the filter must qualify, Linked Entity conditions are not
 /// defined for it, a context source filter must parse, and ordering may
@@ -136,21 +191,9 @@ pub(super) async fn check_temporal_query(
     ctx: &Context,
     q_ast: Option<&antares_ql::QNode>,
 ) -> ApiResult<()> {
-    let attrs_qualify = params.get("attrs").is_some_and(|a| {
-        a.split(',')
-            .any(|n| antares_ql::is_non_system_attr(n.trim()))
-    });
-    let q_qualifies = q_ast.is_some_and(|ast| {
-        ast.attribute_paths()
-            .iter()
-            .any(|h| antares_ql::is_non_system_attr(h))
-    });
-    let has_filter = params.contains_key("type")
-        || attrs_qualify
-        || q_qualifies
-        || params.contains_key("georel")
-        || params.get("local").map(String::as_str) == Some("true");
-    if !has_filter {
+    // Table 6.4.3.2-1, as on the entity query (5.7.2.4)
+    crate::entities::star_type_local(params)?;
+    if !crate::entities::qualifies_non_wide(params, q_ast) {
         return Err(NgsiError::BadRequestData(
             "temporal query needs at least one of type, attrs, q, georel (5.7.4)".into(),
         )
@@ -223,6 +266,7 @@ pub(super) fn respond_aggregated(
         params,
         outcome.rows,
         "/ngsi-ld/v1/temporal/entities",
+        accept,
         total,
     )?;
     let timeprop = tq.map_or("observedAt", |t| t.timeproperty.as_str());
@@ -267,15 +311,17 @@ pub(super) fn respond_aggregated(
 /// not narrow away itself.
 pub(super) fn type_and_attrs_match(
     doc: &Value,
-    types: Option<&Vec<String>>,
+    type_sel: Option<&Vec<Vec<String>>>,
     entity_attr_filter: Option<&Vec<String>>,
 ) -> bool {
-    if let Some(types) = types {
+    if let Some(sel) = type_sel {
+        // 4.17: one alternative whose every type the Entity has
         let etypes = doc["type"].as_array().cloned().unwrap_or_default();
-        if !etypes
-            .iter()
-            .any(|t| types.iter().any(|w| Some(w.as_str()) == t.as_str()))
-        {
+        if !sel.iter().any(|and_group| {
+            and_group
+                .iter()
+                .all(|w| etypes.iter().any(|t| t.as_str() == Some(w.as_str())))
+        }) {
             return false;
         }
     }
@@ -336,7 +382,7 @@ pub(crate) async fn query_temporal_inner(
     headers: &HeaderMap,
     filter: &crate::policy::Filter,
 ) -> ApiResult<Response> {
-    query_temporal_collected(st, params, headers, filter, None).await
+    query_temporal_collected(st, params, headers, filter, None, None).await
 }
 
 /// The same query, with the merged documents of each page handed to `merged`
@@ -344,18 +390,24 @@ pub(crate) async fn query_temporal_inner(
 /// query and has to STORE what it matched: for an Evolution held by a
 /// registered Context Source there is nothing else in this broker to store —
 /// the fan-out's answer is the only copy, and the response body is a
-/// presentation of it that compaction does not undo.
+/// presentation of it that compaction does not undo. `ctx`, when given,
+/// stands for the Link header's: a Snapshot's own @context, which may be
+/// inline and so has no Link form.
 pub(crate) async fn query_temporal_collected(
     st: &AppState,
     params: &HashMap<String, String>,
     headers: &HeaderMap,
     filter: &crate::policy::Filter,
     merged: Option<&mut Vec<Value>>,
+    ctx: Option<std::sync::Arc<Context>>,
 ) -> ApiResult<Response> {
     let tenant = tenant_from(headers)?;
     check_params(params, QUERY_PARAMS)?;
     let accept = parse_accept(headers)?;
-    let ctx = request_context(&st.loader, headers).await?;
+    let ctx = match ctx {
+        Some(ctx) => ctx,
+        None => request_context(&st.loader, headers).await?,
+    };
     // 5.7.4.4 a-e: id/idPattern alone are NOT sufficient, and the attrs
     // list / q must include at least one non-system Attribute to qualify.
     let q_ast = params.get("q").map(|q| parse_q(q)).transpose()?;
@@ -428,10 +480,17 @@ pub(crate) async fn query_temporal_collected(
             req.params,
             matches,
             "/ngsi-ld/v1/temporal/entities",
+            accept,
             total,
         )?
     } else {
-        crate::paging::paginate(st, req.params, matches, "/ngsi-ld/v1/temporal/entities")?
+        crate::paging::paginate(
+            st,
+            req.params,
+            matches,
+            "/ngsi-ld/v1/temporal/entities",
+            accept,
+        )?
     };
     if let Some(sink) = merged {
         sink.extend(page.iter().cloned());
@@ -496,6 +555,7 @@ const QUERY_PARAMS: &[&str] = &[
     "splitEntities",
     "expandValues",
     "jsonKeys",
+    "langProperties",
 ];
 
 /// 5.7.4.3 expandValues: the same 4.9 EXAMPLE 12 coercion as the entity
@@ -506,15 +566,7 @@ fn expand_q_values(
     params: &HashMap<String, String>,
     ctx: &Context,
 ) -> antares_ql::QNode {
-    antares_ql::eval::apply_expand_values(
-        ast,
-        antares_ql::eval::expansion_list(
-            params.get("expandValues").map(String::as_str),
-            params.get("jsonKeys").map(String::as_str),
-        )
-        .as_deref(),
-        ctx,
-    )
+    crate::repr::value_lists(ast, params, ctx)
 }
 
 /// One 5.7.4 request as every stage after the narrowing reads it; `params`
@@ -541,6 +593,10 @@ struct Parsed<'p> {
     trepr: TRepr,
     ids: Option<Vec<&'p str>>,
     id_pattern: Option<IdMatcher>,
+    /// the 4.17 type selection: alternatives of types an Entity must all
+    /// have; `None` for no selector or `*`
+    type_sel: Option<Vec<Vec<String>>>,
+    /// every type the selection names, the store's (OR) prefilter
     types: Option<Vec<String>>,
     /// what the window keeps per Entity
     attrs_filter: Option<Vec<String>>,
@@ -583,10 +639,12 @@ impl<'p> Parsed<'p> {
             antares_model::EntityId::new(id)?;
         }
         let id_pattern = id_matcher(params.get("idPattern"))?;
-        let types: Option<Vec<String>> = params.get("type").map(|s| {
-            s.split([',', '|'])
-                .map(|t| ctx.expand_key(t.trim()))
-                .collect()
+        let type_sel = crate::entities::type_selection(params, ctx);
+        let types: Option<Vec<String>> = type_sel.as_ref().map(|sel| {
+            let mut all: Vec<String> = sel.iter().flatten().cloned().collect();
+            all.sort();
+            all.dedup();
+            all
         });
         let attrs_filter = selection(&trepr);
         let (entity_attr_filter, shown_attrs) = if ruled {
@@ -608,6 +666,7 @@ impl<'p> Parsed<'p> {
             trepr,
             ids,
             id_pattern,
+            type_sel,
             types,
             attrs_filter,
             entity_attr_filter,
@@ -635,7 +694,7 @@ impl<'p> Parsed<'p> {
         self.tq
             .as_ref()
             .map(|t| antares_store::filter::InstanceRange {
-                timerel: &t.timerel,
+                timerel: t.timerel.as_str(),
                 time_at: &t.time_at,
                 end_time_at: t.end_time_at.as_deref(),
                 timeproperty: &t.timeproperty,
@@ -727,6 +786,12 @@ impl Pushdown {
         let page = (exact || (no_geo && qry.scope_q.is_none() && q_page_exact))
             && ruled.is_some()
             && qry.id_pattern.is_none()
+            // a 4.17 AND group is judged after the store's OR prefilter
+            && qry
+                .type_sel
+                .iter()
+                .flatten()
+                .all(|and_group| and_group.len() == 1)
             && params.get("orderBy").is_none()
             && params.get("datasetId").is_none()
             && params.get("pick").is_none()
@@ -801,10 +866,22 @@ async fn fetch_temporal(
             }),
         oldest_first: !page_n.desc,
         timeproperty: &qry.timeprop,
-        page: plan.page.then_some(antares_store::filter::Page {
-            offset: plan.offset as i64,
-            limit: plan.limit as i64,
-            count: true,
+        page: Some(if plan.page {
+            antares_store::filter::Page {
+                offset: plan.offset as i64,
+                limit: plan.limit as i64,
+                // without count=true the store only says whether a next page
+                // exists, as on the entity query path
+                count: req.params.get("count").map(String::as_str) == Some("true"),
+            }
+        } else {
+            // the client's page cannot be pushed: the store still reads no
+            // more than the fold budget and one more, which says it is past
+            antares_store::filter::Page {
+                offset: 0,
+                limit: i64::try_from(fold_budget().saturating_add(1)).unwrap_or(i64::MAX),
+                count: false,
+            }
         }),
         page_attrs: plan.page_attrs.as_deref().filter(|_| plan.page),
         q: qry.q_ast.as_ref(),
@@ -819,7 +896,26 @@ async fn fetch_temporal(
             anchor: qry.tq.as_ref().map(|t| t.time_at.as_str()),
         }),
     };
-    Ok(req.st.temporal.query_temporal(req.tenant, &tf).await?)
+    let mut outcome = req.st.temporal.query_temporal(req.tenant, &tf).await?;
+    // 5.5.6: a match set the page cannot be pushed into is held whole until
+    // it is paged here, so it is bounded like every unpaginated fold
+    if !plan.page && outcome.rows.len() > fold_budget() {
+        return Err(NgsiError::TooManyResults(format!(
+            "the query matches more than {} Entities and cannot be paged in the store; \
+             narrow it",
+            fold_budget()
+        ))
+        .into());
+    }
+    // only the client's own page is a page the answer may take as applied
+    outcome.paged &= plan.page;
+    Ok(outcome)
+}
+
+/// The most Entities a temporal query whose page cannot be pushed into the
+/// store holds at once (`ANTARES_DISCOVERY_SCAN_MAX`).
+fn fold_budget() -> usize {
+    *crate::bounds::MAX_FOLD_DOCS
 }
 
 /// 5.7.4.4: fan the query out to matching queryTemporal registrations
@@ -909,7 +1005,7 @@ fn qualifies(
         (None, Some(matches)) if !matches(id) => return None,
         _ => {}
     }
-    if !type_and_attrs_match(&doc, qry.types.as_ref(), qry.entity_attr_filter.as_ref()) {
+    if !type_and_attrs_match(&doc, qry.type_sel.as_ref(), qry.entity_attr_filter.as_ref()) {
         return None;
     }
     if !conditions_hold(&mut doc, tq, qry.q_ast.as_ref(), geos, ctx) {
@@ -1130,7 +1226,7 @@ pub async fn batch_temporal_query(
             &params,
             &["limit", "offset", "count", "options", "format", "local"],
         )?;
-        parse_accept(&headers)?;
+        let accept = parse_accept(&headers)?;
         let parsed = parse_body(&st, &headers, &body, BodyKind::Standard).await?;
         let q = parsed.object(NgsiError::BadRequestData(
             "query body must be an object".into(),
@@ -1154,7 +1250,12 @@ pub async fn batch_temporal_query(
             geo: named.geo.as_ref(),
         )
         .await?;
-        query_temporal_inner(&st, &vp, &headers, &filter).await
+        // 5.5.7: the terms of an application/ld+json body resolve against
+        // the body's own @context, not the Link header's
+        // the body's own @context, not the Link header's; a json answer
+        // links that @context, hosted when it is inline (6.3.6)
+        let ctx = crate::contexts::linkable(&st, &tenant, &parsed.ctx, accept).await?;
+        query_temporal_collected(&st, &vp, &headers, &filter, None, Some(ctx)).await
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -1163,8 +1264,10 @@ pub async fn batch_temporal_query(
 /// temporal query pipeline itself (5.7.4.4) run unpaged — the ids of its
 /// result set form the EntityMap; the createEntityMapQueryTemporal
 /// registrations are then merged like 5.14.4.
-/// Known ceiling: candidate ids are read from the internal 5.7.4 response capped
-/// at max_limit; raise the cap if temporal sets outgrow it.
+/// The candidate ids are read from the internal 5.7.4 response, one page of
+/// max_limit Entities: a match set past it is refused (TooManyResults), since
+/// the map fixes every later page to the ids it holds and a cut map would
+/// leave the rest unreachable without a word.
 pub(crate) async fn build_temporal_map(
     st: &AppState,
     tenant: &TenantId,
@@ -1212,9 +1315,18 @@ pub(crate) async fn build_temporal_map(
         eff.remove(k);
     }
     eff.insert("limit".into(), st.max_limit.to_string());
+    show_ids(&mut eff);
     // Box::pin: build_temporal_map is reachable from query_temporal_inner
     // (entityMap=true), so this recursive edge needs indirection.
-    let resp = Box::pin(query_temporal_inner(st, &eff, headers, filter)).await?;
+    let resp = Box::pin(query_temporal_inner(st, &eff, &ids_shown(headers), filter)).await?;
+    let more = resp
+        .headers()
+        .get_all(axum::http::header::LINK)
+        .iter()
+        .any(|l| l.to_str().is_ok_and(|l| l.contains("rel=\"next\"")));
+    if more {
+        return Err(crate::entity_map::map_too_wide(st.max_limit).into());
+    }
     let bytes = axum::body::to_bytes(resp.into_body(), st.max_answer_bytes)
         .await
         .map_err(|_| NgsiError::TooManyResults(crate::bounds::ANSWER_TOO_LARGE.into()))?;

@@ -21,21 +21,21 @@ members = [
 exclude = ["fuzz", "vendor/rumqttc"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "EUPL-1.2"
 repository = "https://github.com/joinedcontext/Antares-NGSI-LD-Context-Broker"
 rust-version = "1.97"
 
 [workspace.dependencies]
-antares-model = { package = "ngsild-model", path = "crates/antares-model", version = "0.2" }
+antares-model = { package = "ngsild-model", path = "crates/antares-model", version = "0.3" }
 antares-store = { path = "crates/antares-store" }
-antares-jsonld = { package = "ngsild-jsonld", path = "crates/antares-jsonld", version = "0.2" }
-antares-ql = { package = "ngsild-ql", path = "crates/antares-ql", version = "0.2" }
+antares-jsonld = { package = "ngsild-jsonld", path = "crates/antares-jsonld", version = "0.3" }
+antares-ql = { package = "ngsild-ql", path = "crates/antares-ql", version = "0.3" }
 antares-sql = { path = "crates/antares-sql", default-features = false }
 antares-bus = { path = "crates/antares-bus" }
 antares-api = { path = "crates/antares-api", default-features = false }
-antares-matcher = { package = "ngsild-matcher", path = "crates/antares-matcher", version = "0.2" }
+antares-matcher = { package = "ngsild-matcher", path = "crates/antares-matcher", version = "0.3" }
 antares-notifier = { path = "crates/antares-notifier", default-features = false }
 antares-plugin-example = { path = "examples/plugin-example" }
 
@@ -52,7 +52,7 @@ async-trait = "0.1"
 # `antares_jsonld::client_builder`, and trust anchors come from the
 # platform store (the image carries one) widened by ANTARES_EXTRA_CA_FILE.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 # 4.23.3 EXAMPLES 6/7: orderBy collation — ICU4X collator, compiled data
 icu_collator = "2"
 icu_locale_core = "2"
@@ -72,8 +72,8 @@ brotli = "9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SHA-256 digests (antares-api)
-sha2 = { version = "0.10", default-features = false }
-redb = "4.1"
+sha2 = { version = "0.11", default-features = false }
+redb = "5"
 # the at-rest seal of notification credentials (antares-sql); both
 # already in the tree through rustls and sqlx
 ring = "0.17"
@@ -83,30 +83,33 @@ rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-
 # (use-rustls-no-provider) so the workspace stays on ONE rustls stack with
 # ring only — aws-lc-sys (C + cmake) never enters the build.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# the platform trust store for mqtts, widened by ANTARES_EXTRA_CA_FILE
+# (antares-notifier); already in the tree through rumqttc
+rustls-native-certs = "0.8"
 # Geoquery evaluator (4.10): DE-9IM relate + GeoJSON conversion
 # no rayon: the geo operations here run per request on the runtime, and
 # rayon's pool (crossbeam-epoch) is what Miri rejects
-geo = { version = "0.33", default-features = false }
+geo = { version = "0.34", default-features = false }
 geo-types = "0.7"
 geojson = "1"
 # @context parsed-LRU, sonic ingest fast path, allocator
 moka = { version = "0.12", features = ["sync"] }
 sonic-rs = "0.5"
-tikv-jemallocator = "0.7"
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "json", "chrono", "uuid", "migrate", "macros"] }
+tikv-jemallocator = "0.8"
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "json", "time", "uuid", "migrate", "macros"] }
 # The JetStream change spine — official client, KV + streams in core
 # (0.50; pre-1.0 pin — upgrade in dedicated PRs)
 # Default features minus "websockets": the bus dials nats:// only, and that
 # transport pulled webpki-roots 0.26 (RUSTSEC-2026-0381) via tokio-websockets.
-async-nats = { version = "0.50", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "ring", "jetstream", "nkeys", "crypto", "object-store", "kv", "nuid"] }
+async-nats = { version = "0.53", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "ring", "jetstream", "nkeys", "crypto", "object-store", "kv", "nuid"] }
 futures-util = { version = "0.3", default-features = false }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 # Observability: antares_ Prometheus metrics, env-gated OTLP traces
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [

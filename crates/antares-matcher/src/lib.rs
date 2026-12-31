@@ -29,6 +29,7 @@
 #![deny(missing_docs)]
 
 use antares_jsonld::Context;
+use antares_model::datetime::DateTimeExt;
 use antares_model::dt_key;
 use antares_ql::eval::EntityLookup;
 use antares_ql::geo::GeoQuery;
@@ -40,17 +41,37 @@ fn sub_str<'a>(sub: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    time::OffsetDateTime::now_utc().to_utc_millis()
 }
 
-/// Every predicate at once: active, entities selector (5.2.33), `q` /
-/// `scopeQ` / `geoQ` conditions, throttling window. `lookup` resolves 4.9
-/// linked-entity terms (`attr{…}`); `&|_| None` when no store is at hand.
+/// Every predicate at once: active, entities selector (5.2.33) or, without
+/// one, `watchedAttributes`, `q` / `scopeQ` / `geoQ` conditions, throttling
+/// window. `lookup` resolves 4.9 linked-entity terms (`attr{…}`); `&|_| None`
+/// when no store is at hand.
 pub fn would_notify(sub: &Value, doc: &Value, ctx: &Context, lookup: EntityLookup) -> bool {
     is_active(sub)
         && selector_match(sub, doc, ctx)
+        && watched_match(sub, doc)
         && conditions_match(sub, doc, ctx, lookup)
         && !throttled(sub)
+}
+
+/// 5.8.1.4: "If no subscribed entities have been specified, all entities
+/// with attributes matching at least one member of watchedAttributes are
+/// subscribed to." A subscription with an `entities` selector, or without
+/// `watchedAttributes`, is not narrowed here. The names are the stored
+/// (expanded) IRIs, as the entity's attribute keys are.
+pub fn watched_match(sub: &Value, doc: &Value) -> bool {
+    if sub.get("entities").is_some() {
+        return true;
+    }
+    let Some(watched) = sub.get("watchedAttributes").and_then(Value::as_array) else {
+        return true;
+    };
+    watched
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|a| doc.get(a).is_some())
 }
 
 /// 5.8.1.4 / 5.2.12: `isActive` false or an `expiresAt` in the past means
@@ -149,15 +170,15 @@ pub fn conditions_match(sub: &Value, doc: &Value, ctx: &Context, lookup: EntityL
                 // nothing at all for one that does not; cache the coerced
                 // tree beside the parsed one if a deployment measures it.
                 let coerced;
-                let node: &antares_ql::QNode = match antares_ql::eval::expansion_list(
-                    sub_str(sub, "expandValues"),
-                    sub_str(sub, "jsonKeys"),
-                ) {
-                    None => &node,
-                    Some(list) => {
-                        coerced = antares_ql::eval::apply_expand_values(
+                let lists = (sub_str(sub, "expandValues"), sub_str(sub, "jsonKeys"));
+                let node: &antares_ql::QNode = match lists {
+                    (None, None) => &node,
+                    (expand, json) => {
+                        coerced = antares_ql::eval::apply_value_lists(
                             (*node).clone(),
-                            Some(&list),
+                            expand,
+                            json,
+                            None,
                             ctx,
                         );
                         &coerced
@@ -207,11 +228,11 @@ pub fn throttled(sub: &Value) -> bool {
     else {
         return false;
     };
-    chrono::DateTime::parse_from_rfc3339(last).is_ok_and(|t| {
-        chrono::Utc::now()
-            .signed_duration_since(t.with_timezone(&chrono::Utc))
-            .num_milliseconds()
-            < (secs * 1000.0) as i64
+    antares_model::datetime::parse(last).is_some_and(|t| {
+        time::OffsetDateTime::now_utc()
+            .since(t)
+            .whole_milliseconds()
+            < (secs * 1000.0) as i128
     })
 }
 
@@ -222,6 +243,24 @@ mod tests {
     use std::sync::Arc;
 
     const DC: &str = "https://uri.etsi.org/ngsi-ld/default-context";
+
+    /// 5.8.1.4: without `entities`, a subscription takes the entities that
+    /// carry at least one watched attribute, and only those.
+    #[test]
+    fn watched_attributes_alone_subscribe_only_entities_that_carry_one() {
+        let sub = json!({"type": "Subscription",
+                         "watchedAttributes": [format!("{DC}/speed")]});
+        let with = json!({"id": "urn:a", "type": [format!("{DC}/V")],
+                          format!("{DC}/speed"): [{"type": "Property", "value": 1}]});
+        let without = json!({"id": "urn:b", "type": [format!("{DC}/V")],
+                             format!("{DC}/brand"): [{"type": "Property", "value": "x"}]});
+        assert!(would_notify(&sub, &with, &ctx(), &|_| None));
+        assert!(!would_notify(&sub, &without, &ctx(), &|_| None));
+        // a selector decides the entity set itself
+        let selected = json!({"type": "Subscription", "entities": [{"type": format!("{DC}/V")}],
+                              "watchedAttributes": [format!("{DC}/speed")]});
+        assert!(would_notify(&selected, &without, &ctx(), &|_| None));
+    }
 
     /// The core context once per process, with no loader behind it: the
     /// interpreter-run of these tests (Miri) must not pay for a cache and an
@@ -363,8 +402,7 @@ mod tests {
             "an old lastNotification is outside the window"
         );
         // the window is in seconds: 10 s ago is inside 60 s and outside 5 s
-        let ago = (chrono::Utc::now() - chrono::Duration::seconds(10))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ago = (time::OffsetDateTime::now_utc() - time::Duration::seconds(10)).to_utc_millis();
         s["notification"]["lastNotification"] = json!(ago);
         s["throttling"] = json!(60);
         assert!(throttled(&s), "10 s ago, 60 s window");

@@ -29,7 +29,7 @@ sonic-rs = { workspace = true, optional = true }
 futures-util = { workspace = true, features = ["std"] }
 # the tenant digest.
 sha2 = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 icu_collator = { workspace = true }
 icu_locale_core = { workspace = true }
 uuid = { workspace = true }
@@ -164,6 +164,11 @@ path = "tests/forward_transport.rs"
 # own process: sets ANTARES_MAX_FED_RESPONSE_BYTES
 name = "fed_bounds_5_7"
 path = "tests/fed_bounds_5_7.rs"
+
+[[test]]
+# own process: sets ANTARES_POLICY_SUBJECT_HEADERS
+name = "admin_auth_subject"
+path = "tests/admin_auth_subject.rs"
 
 [[test]]
 # own process: sets ANTARES_POLICY_SUBJECT_HEADERS

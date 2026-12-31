@@ -770,7 +770,7 @@ async fn ts104176_6_2_4_head_takes_context_from_link() {
         req.body(Body::empty()).expect("request")
     };
     let (status, headers, body) = send(&st, head(Some(&link))).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert_eq!(body, Value::Null, "a HEAD answer has no body");
     let echoed = headers
         .get("Link")

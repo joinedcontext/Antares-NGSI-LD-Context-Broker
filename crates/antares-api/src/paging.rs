@@ -27,14 +27,16 @@ pub fn attach_warnings(resp: &mut Response, warnings: &[String]) {
 /// most L elements per page; remaining elements are flagged with a next
 /// pointer carrying every parameter needed to fetch the page, prev on every
 /// iteration but the first, and only prev on the last. Shared by every
-/// paginated list operation (5.7.2, 5.7.4, 5.8.4, 5.10.2, 5.11.5).
+/// paginated list operation (5.7.2, 5.7.4, 5.8.4, 5.10.2, 5.11.5). The Links
+/// carry `accept`, the negotiated media type (6.3.10).
 pub fn paginate(
     st: &AppState,
     params: &HashMap<String, String>,
     matches: Vec<Value>,
     path: &str,
+    accept: Accept,
 ) -> ApiResult<(Vec<Value>, Option<usize>, Vec<String>)> {
-    paginate_impl(st, params, matches, path, Accept::Json, None, false)
+    paginate_impl(st, params, matches, path, accept, None, false)
 }
 
 /// The store already applied ORDER BY id + LIMIT/OFFSET and counted the
@@ -44,9 +46,10 @@ pub fn paginate_pre(
     params: &HashMap<String, String>,
     page: Vec<Value>,
     path: &str,
+    accept: Accept,
     total: usize,
 ) -> ApiResult<(Vec<Value>, Option<usize>, Vec<String>)> {
-    paginate_impl(st, params, page, path, Accept::Json, Some(total), false)
+    paginate_impl(st, params, page, path, accept, Some(total), false)
 }
 
 /// `paginate_pre` for a caller that negotiated a media type: the store
@@ -69,6 +72,11 @@ pub fn paginate_pre_accept(
 /// the last id shown instead of skipping `offset` rows; the Link still
 /// carries `offset`, so the page numbers a client reads stay true.
 pub(crate) const CURSOR: &str = "cursor";
+
+/// The parameter that names the EntityMap a page is read from, in the Links
+/// of a query that uses one: 6.4.7.2 of TS 104 176 has the client dereference
+/// the Link alone, so the map cannot be left to a header it would have to add.
+pub(crate) const MAP_REF: &str = "entityMapId";
 /// The longest cursor read: an Entity id is at most 256 bytes as hex, plus
 /// the tag.
 const CURSOR_MAX: usize = 1024;
@@ -196,8 +204,8 @@ pub(crate) fn with_next_cursor(
     let cursor = encode_cursor(view, tenant, &next, last);
     links
         .into_iter()
-        .map(|l| match l.split_once(">; rel=\"next\"") {
-            Some((target, rest)) => format!("{target}&{CURSOR}={cursor}>; rel=\"next\"{rest}"),
+        .map(|l| match l.split_once(">;rel=\"next\"") {
+            Some((target, rest)) => format!("{target}&{CURSOR}={cursor}>;rel=\"next\"{rest}"),
             None => l,
         })
         .collect()
@@ -272,6 +280,45 @@ pub(crate) fn link_media_type(accept: Accept) -> &'static str {
     }
 }
 
+/// The next/prev Links of an entity list page (4.12, 6.3.10): every
+/// parameter of the request but the offset and the keyset cursor, sorted (the
+/// suite string-compares links, 031_02), typed with the negotiated media
+/// type. `more`: a page follows this one.
+pub(crate) fn page_links(
+    params: &HashMap<String, String>,
+    path: &str,
+    accept: Accept,
+    offset: usize,
+    limit: usize,
+    more: bool,
+) -> Vec<String> {
+    let mk = |off: usize, rel: &str| {
+        let mut qp: Vec<String> = params
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "offset" | CURSOR))
+            .map(|(k, v)| format!("{k}={}", query_value(v)))
+            .collect();
+        qp.push(format!("offset={off}"));
+        qp.sort();
+        // 6.3.10: "At least, the type Link Target Attribute shall be included
+        // ... and its value shall be exactly equal to the media type resulting
+        // from the original request" — for EVERY media type.
+        format!(
+            "<{path}?{}>;rel=\"{rel}\";type=\"{}\"",
+            qp.join("&"),
+            link_media_type(accept)
+        )
+    };
+    let mut links = Vec::new();
+    if more {
+        links.push(mk(offset.saturating_add(limit), "next"));
+    }
+    if offset > 0 {
+        links.push(mk(offset.saturating_sub(limit.max(1)), "prev"));
+    }
+    links
+}
+
 fn paginate_impl(
     st: &AppState,
     params: &HashMap<String, String>,
@@ -287,42 +334,33 @@ fn paginate_impl(
         Some(_) => matches, // already exactly the page (store pushdown)
         None => matches.into_iter().skip(offset).take(limit).collect(),
     };
+    let more = offset.saturating_add(limit) < total && limit > 0;
+    if !csource_style {
+        let links = page_links(params, path, accept, offset, limit, more);
+        return Ok((page, count.then_some(total), links));
+    }
     let mut links = Vec::new();
     // csource resources: the suite string-compares links against
-    // `?other…&limit=N&offset=M` order (037_11, 041_03); entity lists keep
-    // sorted params (031_02). The type suffix follows Accept for both.
+    // `?other…&limit=N&offset=M` order (037_11, 041_03). The type suffix
+    // follows Accept.
     let mut mk = |off: usize, rel: &str| {
-        let mut qp: Vec<String>;
-        if csource_style {
-            qp = params
-                .iter()
-                .filter(|(k, _)| !matches!(k.as_str(), "offset" | "limit"))
-                .map(|(k, v)| format!("{k}={}", query_value(v)))
-                .collect();
-            qp.sort();
-            if let Some(l) = params.get("limit") {
-                qp.push(format!("limit={l}"));
-            }
-            qp.push(format!("offset={off}"));
-        } else {
-            qp = params
-                .iter()
-                .filter(|(k, _)| !matches!(k.as_str(), "offset" | CURSOR))
-                .map(|(k, v)| format!("{k}={}", query_value(v)))
-                .collect();
-            qp.push(format!("offset={off}"));
-            qp.sort(); // deterministic order — the suite string-compares links
+        let mut qp: Vec<String> = params
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "offset" | "limit"))
+            .map(|(k, v)| format!("{k}={}", query_value(v)))
+            .collect();
+        qp.sort();
+        if let Some(l) = params.get("limit") {
+            qp.push(format!("limit={l}"));
         }
-        // 6.3.10: "At least, the type Link Target Attribute shall be included
-        // ... and its value shall be exactly equal to the media type resulting
-        // from the original request" — for EVERY media type, not just ld+json.
+        qp.push(format!("offset={off}"));
         let ty = link_media_type(accept);
         links.push(format!(
-            "<{path}?{}>; rel=\"{rel}\";type=\"{ty}\"",
+            "<{path}?{}>;rel=\"{rel}\";type=\"{ty}\"",
             qp.join("&")
         ));
     };
-    if offset.saturating_add(limit) < total && limit > 0 {
+    if more {
         mk(offset.saturating_add(limit), "next");
     }
     if offset > 0 {
@@ -339,8 +377,9 @@ fn paginate_impl(
 /// (4.23.2). Mixed datatypes rank Numbers < Strings < Object < Array <
 /// Boolean < Time < Date < DateTime < Null < absent (4.23.2). Paths may be
 /// dotted (EXAMPLE 5) or carry one trailing [member.path] bracket
-/// (EXAMPLE 4). String comparison is codepoint order by default; the
-/// `collation` parameter selects an ICU collation (4.23.3 EXAMPLES 6/7).
+/// (EXAMPLE 4). String comparison is the ICU root collation by default
+/// (4.23.1: "und-x-icu"); the `collation` parameter selects another ICU
+/// collation (4.23.3 EXAMPLES 6/7).
 ///
 /// 4.23.3 EXAMPLES 6/7: the ICU collator for an RFC 6067 collation tag
 /// (e.g. und-u-ks-identic, de-u-co-phonebk). The co/kf/kn keywords travel
@@ -387,15 +426,18 @@ fn build_collator(tag: &str) -> Result<icu_collator::CollatorBorrowed<'static>, 
 }
 
 /// The expanded Attribute each key of an `orderBy` spec reads, as
-/// [`order_entities`] parses it; `id`, `type`, `createdAt` and `modifiedAt`
-/// are core members, no Attribute.
+/// [`order_entities`] parses it; `id`, `type`, `scope`, `createdAt` and
+/// `modifiedAt` are core members, no Attribute.
 pub(crate) fn order_heads(spec: &str, ctx: &antares_jsonld::Context) -> Vec<String> {
     spec.split(',')
         .filter_map(|part| {
             let member = part.trim().split(';').next()?.trim();
             let head = member.split('[').next()?.split('.').next()?;
-            (!matches!(head, "" | "id" | "type" | "createdAt" | "modifiedAt"))
-                .then(|| ctx.expand_key(head))
+            (!matches!(
+                head,
+                "" | "id" | "type" | "scope" | "createdAt" | "modifiedAt"
+            ))
+            .then(|| ctx.expand_key(head))
         })
         .collect()
 }
@@ -456,11 +498,9 @@ pub fn order_entities(
             dir,
         });
     }
-    // 4.23.3 EXAMPLES 6/7: collation names an ICU ordering for strings
-    let collator = params
-        .get("collation")
-        .map(|t| build_collator(t))
-        .transpose()?;
+    // 4.23.3 EXAMPLES 6/7: collation names an ICU ordering for strings;
+    // without one, 4.23.1 and 5.2.43 make it the ICU root collation
+    let collator = build_collator(params.get("collation").map_or("und", String::as_str))?;
     // dist-* keys need the orderFrom reference geometry (4.23.3 EXAMPLE 8-10)
     let refg = if keys
         .iter()
@@ -485,6 +525,12 @@ pub fn order_entities(
         let base = match head.as_str() {
             "id" | "createdAt" | "modifiedAt" => doc.get(head.as_str()).cloned(),
             "type" => doc["type"].as_array().and_then(|a| a.first()).cloned(),
+            // 6.4.3.2: scope is an Entity member, ordered by its first entry
+            // as `type` is
+            "scope" => match doc.get("scope")? {
+                Value::Array(a) => a.first().cloned(),
+                other => Some(other.clone()),
+            },
             _ => {
                 let iri = ctx.expand_key(head);
                 let inst = doc.get(&iri).and_then(Value::as_array)?.first()?;
@@ -568,7 +614,7 @@ pub fn order_entities(
     fn cmp_vals(
         a: &Option<Value>,
         b: &Option<Value>,
-        coll: Option<&icu_collator::CollatorBorrowed<'static>>,
+        coll: &icu_collator::CollatorBorrowed<'static>,
     ) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         match (a, b) {
@@ -591,12 +637,10 @@ pub fn order_entities(
                             // DateTime: canonical key so equal instants in
                             // different 4.6.3 fraction spellings tie (4.11)
                             antares_model::dt_key(sx).cmp(&antares_model::dt_key(sy))
-                        } else if let Some(c) = coll {
-                            // 4.23.3 EXAMPLES 6/7: the named ICU collation
-                            c.compare(sx, sy)
                         } else {
-                            // 4.23.1 default: codepoint order
-                            sx.cmp(sy)
+                            // 4.23.1 root by default, 4.23.3 EXAMPLES 6/7
+                            // the named ICU collation
+                            coll.compare(sx, sy)
                         }
                     }
                     _ => x.to_string().cmp(&y.to_string()),
@@ -636,7 +680,7 @@ pub fn order_entities(
         for (k, ((va, da), (vb, db))) in keys.iter().zip(a.iter().zip(b)) {
             let o = match k.dir {
                 Dir::Asc | Dir::Desc => {
-                    let mut o = cmp_vals(va, vb, collator.as_ref());
+                    let mut o = cmp_vals(va, vb, &collator);
                     if k.dir == Dir::Desc {
                         o = o.reverse();
                     }
@@ -654,7 +698,7 @@ pub fn order_entities(
                     // rank before non-GeoProperties (by value)
                     (Some(_), None) => Ordering::Less,
                     (None, Some(_)) => Ordering::Greater,
-                    (None, None) => cmp_vals(va, vb, collator.as_ref()),
+                    (None, None) => cmp_vals(va, vb, &collator),
                 },
             };
             if o != Ordering::Equal {
@@ -713,7 +757,12 @@ pub(crate) fn query_doc_params(
                 // Table 5.2.33-1: type is the mandatory selector member (a
                 // 4.17 type selection, "*" allowed)
                 match e.get("type") {
-                    Some(Value::String(s)) if !s.is_empty() => types.push(s.clone()),
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        if s != "*" {
+                            antares_ql::check_type_selection(s)?;
+                        }
+                        types.push(s.clone());
+                    }
                     _ => return Err(bad("EntitySelector requires type (5.2.33)".into())),
                 }
                 // id: "String or String[]", valid URI(s)
@@ -787,6 +836,8 @@ pub(crate) fn query_doc_params(
         "join",
         "expandValues",
         "jsonKeys",
+        "langProperties",
+        "entityMapLifetime",
     ] {
         match q.get(k) {
             None => {}
@@ -832,22 +883,19 @@ pub(crate) fn query_doc_params(
             .ok_or_else(|| bad("Query joinLevel must be a positive integer (5.2.23)".into()))?;
         vp.insert("joinLevel".into(), v.to_string());
     }
-    for k in ["entityMap", "splitEntities"] {
+    // TS 104 175 5.2.6.5.5 names the member createEntityMap; the CIM 009
+    // spelling entityMap stays accepted
+    for (k, param) in [
+        ("entityMap", "entityMap"),
+        ("createEntityMap", "entityMap"),
+        ("splitEntities", "splitEntities"),
+    ] {
         match q.get(k) {
             None => {}
             Some(Value::Bool(b)) => {
-                vp.insert(k.into(), b.to_string());
+                vp.insert(param.into(), b.to_string());
             }
             Some(_) => return Err(bad(format!("Query {k} must be a boolean (5.2.23)"))),
-        }
-    }
-    if let Some(l) = q.get("entityMapLifetime") {
-        // ISO 8601 duration; EntityMap lifetimes are the broker's call
-        // ("possibly overriding the requested duration") — 5.14.x surface.
-        if !l.is_string() {
-            return Err(bad(
-                "Query entityMapLifetime must be a string (5.2.23)".into()
-            ));
         }
     }
     match q.get("geoQ") {
@@ -1150,7 +1198,14 @@ mod tests {
     #[test]
     fn next_and_prev_flag_remaining_elements() {
         let st = state();
-        let (page, _, links) = paginate(&st, &params(&[("limit", "1")]), items(3), "/e").unwrap();
+        let (page, _, links) = paginate(
+            &st,
+            &params(&[("limit", "1")]),
+            items(3),
+            "/e",
+            Accept::Json,
+        )
+        .unwrap();
         assert_eq!(page.len(), 1);
         assert!(links.iter().any(|l| l.contains("rel=\"next\"")));
         assert!(
@@ -1162,6 +1217,7 @@ mod tests {
             &params(&[("limit", "1"), ("offset", "1")]),
             items(3),
             "/e",
+            Accept::Json,
         )
         .unwrap();
         assert!(links.iter().any(|l| l.contains("rel=\"next\"")));
@@ -1171,6 +1227,7 @@ mod tests {
             &params(&[("limit", "1"), ("offset", "2")]),
             items(3),
             "/e",
+            Accept::Json,
         )
         .unwrap();
         assert!(
@@ -1186,7 +1243,7 @@ mod tests {
     fn default_page_size_applies() {
         let st = state();
         let n = st.default_limit + 5;
-        let (page, _, links) = paginate(&st, &params(&[]), items(n), "/e").unwrap();
+        let (page, _, links) = paginate(&st, &params(&[]), items(n), "/e", Accept::Json).unwrap();
         assert_eq!(page.len(), st.default_limit);
         assert!(links.iter().any(|l| l.contains("rel=\"next\"")));
     }
@@ -1199,9 +1256,23 @@ mod tests {
         // the ceiling is the one setting, 1,000 unless ANTARES_MAX_LIMIT says otherwise
         assert_eq!((st.max_limit, *crate::bounds::MAX_LIMIT), (1000, 1000));
         let at_max = st.max_limit.to_string();
-        assert!(paginate(&st, &params(&[("limit", &at_max)]), items(1), "/e").is_ok());
+        assert!(paginate(
+            &st,
+            &params(&[("limit", &at_max)]),
+            items(1),
+            "/e",
+            Accept::Json
+        )
+        .is_ok());
         let over = (st.max_limit + 1).to_string();
-        let err = paginate(&st, &params(&[("limit", &over)]), items(1), "/e").unwrap_err();
+        let err = paginate(
+            &st,
+            &params(&[("limit", &over)]),
+            items(1),
+            "/e",
+            Accept::Json,
+        )
+        .unwrap_err();
         assert!(format!("{err:?}").contains("TooManyResults"));
     }
 
@@ -1214,10 +1285,18 @@ mod tests {
             (st.default_limit, *crate::bounds::DEFAULT_LIMIT),
             (100, 100)
         );
-        let (page, _, links) = paginate(&st, &params(&[]), items(1001), "/e").unwrap();
+        let (page, _, links) =
+            paginate(&st, &params(&[]), items(1001), "/e", Accept::Json).unwrap();
         assert_eq!(page.len(), 100);
         assert!(links.iter().any(|l| l.contains("rel=\"next\"")));
-        let (page, _, _) = paginate(&st, &params(&[("limit", "1000")]), items(1001), "/e").unwrap();
+        let (page, _, _) = paginate(
+            &st,
+            &params(&[("limit", "1000")]),
+            items(1001),
+            "/e",
+            Accept::Json,
+        )
+        .unwrap();
         assert_eq!(page.len(), 1000);
     }
 
@@ -1227,10 +1306,16 @@ mod tests {
     fn count_is_returned_only_on_request() {
         let st = AppState::new("http://localhost:9090".into());
         let items: Vec<Value> = (0..3).map(|i| json!({"id": format!("urn:{i}")})).collect();
-        let (_, count, _) =
-            paginate(&st, &params(&[("count", "true")]), items.clone(), "/e").unwrap();
+        let (_, count, _) = paginate(
+            &st,
+            &params(&[("count", "true")]),
+            items.clone(),
+            "/e",
+            Accept::Json,
+        )
+        .unwrap();
         assert_eq!(count, Some(3));
-        let (_, count, _) = paginate(&st, &params(&[]), items, "/e").unwrap();
+        let (_, count, _) = paginate(&st, &params(&[]), items, "/e", Accept::Json).unwrap();
         assert_eq!(count, None, "no count member unless requested");
     }
 
@@ -1246,13 +1331,14 @@ mod tests {
             &params(&[("limit", "0"), ("count", "true")]),
             items.clone(),
             "/e",
+            Accept::Json,
         )
         .unwrap();
         assert!(page.is_empty());
         assert_eq!(count, Some(7));
         assert!(links.is_empty(), "limit=0 pages have no next/prev");
         assert!(
-            paginate(&st, &params(&[("limit", "0")]), items, "/e").is_err(),
+            paginate(&st, &params(&[("limit", "0")]), items, "/e", Accept::Json).is_err(),
             "limit=0 without count is rejected"
         );
     }
@@ -1391,12 +1477,20 @@ mod tests {
             let mut pairs = vec![("type", "T"), ("limit", "0"), ("count", "true")];
             pairs.extend(extra.iter().copied());
             let p = params(&pairs);
-            let scanned = paginate(&st, &p, matches.clone(), "/ngsi-ld/v1/entities").expect("scan");
+            let scanned = paginate(
+                &st,
+                &p,
+                matches.clone(),
+                "/ngsi-ld/v1/entities",
+                Accept::Json,
+            )
+            .expect("scan");
             let pushed = paginate_pre(
                 &st,
                 &p,
                 Vec::new(),
                 "/ngsi-ld/v1/entities",
+                Accept::Json,
                 // what the store's count(*) reports for the same query
                 matches.len(),
             )
@@ -1509,6 +1603,15 @@ mod tests {
             "splitEntities must not be dropped: {vp:?}"
         );
         assert_eq!(vp.get("entityMap").map(String::as_str), Some("true"));
+        // the TS 104 175 name of the same member, with its lifetime
+        let q = json!({"type": "Query", "createEntityMap": true, "entityMapLifetime": "PT1H"});
+        let mut vp = HashMap::new();
+        query_doc_params(q.as_object().expect("object"), false, &mut vp).expect("valid Query");
+        assert_eq!(vp.get("entityMap").map(String::as_str), Some("true"));
+        assert_eq!(
+            vp.get("entityMapLifetime").map(String::as_str),
+            Some("PT1H")
+        );
         // the false reading is carried through unchanged, never as "true"
         let q = json!({"type": "Query", "splitEntities": false});
         let mut vp = HashMap::new();

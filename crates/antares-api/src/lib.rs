@@ -96,6 +96,7 @@ mod ops;
 mod router;
 pub mod secret;
 pub(crate) mod snapshots;
+pub use snapshots::fail_unfinished_snapshots;
 pub(crate) mod stamp;
 pub mod state;
 pub(crate) mod subscriptions;
@@ -109,7 +110,7 @@ pub use antares_notifier::DeliveryPolicy;
 // The sink contract, so a surface reaches it through this crate and names no
 // antares-notifier (rule M2).
 pub use antares_notifier::{
-    build_message, DeliveryError, DeliveryFuture, NotificationSink, Outbound,
+    build_message, redact_userinfo, DeliveryError, DeliveryFuture, NotificationSink, Outbound,
 };
 pub use antares_store::{HistoryScope, ShortHistory, HISTORY_RETENTION, SHORT_HISTORY};
 pub use contexts::public_base;
@@ -1538,7 +1539,7 @@ mod clause_5_2_43 {
             .await;
             assert_eq!(st, StatusCode::CREATED, "{body}");
         }
-        let q = "entityOperations/query";
+        let q = "entityOperations/query?local=true";
         let with_ordering = |o: serde_json::Value| json!({"type": "Query", "entities": [{"type": "Vehicle"}], "ordering": o});
         let (st, body) = send(
             &app,
@@ -1611,7 +1612,7 @@ mod clause_5_2_43 {
         let (st, body) = send(
             &app,
             "GET",
-            "entities?type=Vehicle&orderBy=location;dist-asc&orderFrom=[8,40]&orderGeometry=Point",
+            "entities?type=Vehicle&local=true&orderBy=location;dist-asc&orderFrom=[8,40]&orderGeometry=Point",
             None,
         )
         .await;

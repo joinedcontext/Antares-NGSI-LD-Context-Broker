@@ -13,6 +13,7 @@
 
 use antares_model::{NgsiError, TenantId};
 use antares_ql::{CmpOp, QNode, QValue};
+use antares_store::ChangeVersion;
 use serde_json::Value;
 use sqlx::postgres::PgPool;
 use sqlx::Row;
@@ -149,6 +150,16 @@ fn first_instance_expiry(doc: &Value) -> Option<String> {
         .map(|s| antares_store::filter::canonical_datetime(s).into_owned())
 }
 
+/// The [`ChangeVersion`] of a delete whose `RETURNING` row is `r` (version
+/// at 2, `created_at::text` at 3): one past the version it removed, so it
+/// orders after that row's last write.
+fn deleted_version(r: &sqlx::postgres::PgRow) -> ChangeVersion {
+    ChangeVersion {
+        incarnation: r.get(3),
+        version: r.get::<i64, _>(2).saturating_add(1),
+    }
+}
+
 /// The outbox row's event JSON: what the drain turns into a
 /// `ChangeEvent`. Field names are the bus crate's serde names; `seq` and the
 /// claim check are the drain's business.
@@ -176,12 +187,16 @@ fn change_event(
             })
             .unwrap_or_default()
     }
-    let mut changed: Vec<&str> = Vec::new();
-    for k in keys(prev).into_iter().chain(keys(next)) {
-        if !changed.contains(&k) && prev.and_then(|p| p.get(k)) != next.and_then(|n| n.get(k)) {
-            changed.push(k);
-        }
-    }
+    // Each image's keys are unique, so walking the before-image and then only
+    // the after-image keys it lacks visits every key once: linear in the
+    // attribute count, no membership scan over what was collected.
+    let differs = |k: &str| prev.and_then(|p| p.get(k)) != next.and_then(|n| n.get(k));
+    let in_prev = |k: &str| prev.and_then(|p| p.get(k)).is_some();
+    let changed: Vec<&str> = keys(prev)
+        .into_iter()
+        .filter(|k| differs(k))
+        .chain(keys(next).into_iter().filter(|k| !in_prev(k)))
+        .collect();
     serde_json::json!({
         "tenant": tenant.as_str(),
         "entity_id": id,
@@ -289,7 +304,8 @@ fn arms(wheres: &[String], split: Option<&TypeSplit>) -> Vec<String> {
 /// Does `q` require the Entity to have no `location`, by a top-level
 /// `!location` term? Then `location IS NULL` holds for every match: a stored
 /// geometry comes from an instance's `value` or `object` (`extract`), which
-/// `!location` resolves as present. The conjunct is leakproof, so
+/// `!location` resolves as present, unless that instance has expired (4.22),
+/// which only a row with a past `attrs_expire_at` can hold. The conjunct is leakproof, so
 /// it reaches `i_entities_type_unlocated` (0018) under RLS, where the negated
 /// `@?` read the whole type; the `@?` stays and decides.
 fn unlocated(q: &QNode, expand: &dyn Fn(&str) -> String) -> bool {
@@ -316,14 +332,16 @@ const NAME_IRI: &str = "https://uri.etsi.org/ngsi-ld/default-context/name";
 /// has `name_key` equal to it or NULL (0020: NULL is each shape the key
 /// cannot hold), so `(name_key = $n OR name_key IS NULL)` narrows by a
 /// leakproof btree under RLS where the `@?` read the whole Tenant;
-/// the `@?` stays and decides. A NUL is no Postgres text: no narrowing.
+/// the `@?` stays and decides. A NUL is no Postgres text and a DateTime has
+/// several spellings: no narrowing.
 fn named<'q>(q: &'q QNode, expand: &dyn Fn(&str) -> String) -> Option<&'q str> {
     match q {
         QNode::Cmp {
             path,
             op: CmpOp::Eq,
-            value: QValue::Str(want),
+            value: value @ QValue::Str(want),
         } if path.links.is_empty()
+            && !antares_ql::sql::names_an_instant(value)
             && path.bracket.is_none()
             && !want.contains('\0')
             && matches!(path.path.as_slice(), [term] if expand(term) == NAME_IRI) =>
@@ -334,19 +352,6 @@ fn named<'q>(q: &'q QNode, expand: &dyn Fn(&str) -> String) -> Option<&'q str> {
         _ => None,
     }
 }
-
-/// The Entity's own members, which `entity_value_rows` (0024) gives no row:
-/// an `attrs=` naming one is not narrowed.
-const OWN_MEMBERS: &[&str] = &[
-    "id",
-    "type",
-    "scope",
-    "@context",
-    "createdAt",
-    "modifiedAt",
-    "deletedAt",
-    "expiresAt",
-];
 
 /// The longest string `entity_values.txt` (0024) keys, in bytes.
 const MAX_KEYED_TEXT: usize = 1024;
@@ -444,7 +449,12 @@ fn value_probe(tenant: &TenantId, iri: String, key: ValueKey<'_>) -> Probe {
 /// `attrs=` as a probe of presence rows (0024), `None` when it names one of
 /// the Entity's own members, which have none.
 fn attrs_probe(tenant: &TenantId, attrs: &[String]) -> Option<Probe> {
-    if attrs.iter().any(|a| OWN_MEMBERS.contains(&a.as_str())) {
+    // the Entity's own members, which `entity_value_rows` (0024) gives no
+    // row: an `attrs=` naming one is not narrowed
+    if attrs
+        .iter()
+        .any(|a| antares_model::ENTITY_META_KEYS.contains(&a.as_str()))
+    {
         return None;
     }
     let names = Bind::TextArr(super::storable(attrs));
@@ -664,7 +674,7 @@ fn query_sql(
 /// can tell it. Uncounted, the smallest total consistent with "a next page
 /// exists", enough for the next/prev links and never shown as a count;
 /// counted, a last page that holds rows (or the first, empty one).
-fn page_total(p: &Page, rows: usize, more: bool) -> Option<i64> {
+pub(super) fn page_total(p: &Page, rows: usize, more: bool) -> Option<i64> {
     let seen = p.offset.saturating_add(rows as i64);
     match (p.count, more) {
         (false, _) => Some(seen.saturating_add(i64::from(more))),
@@ -759,11 +769,22 @@ impl PgEntityStore {
         id: &str,
         doc: &Value,
     ) -> Result<bool, sqlx::Error> {
+        Ok(self.create_stamped(tenant, id, doc).await?.is_some())
+    }
+
+    /// [`Self::create`] with the created row's [`ChangeVersion`] for the
+    /// change hook, `None` when the id is taken.
+    pub async fn create_stamped(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        doc: &Value,
+    ) -> Result<Option<ChangeVersion>, sqlx::Error> {
         let e = extract(doc);
         let mut tx = super::begin(&self.pool).await?;
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         crate::store::pg::claim_tenant(&mut tx, tenant).await?;
-        let done = sqlx::query(
+        let created = sqlx::query(
             "INSERT INTO entities
                (tenant_id, id, entity, types, scopes, created_at, modified_at, expires_at,
                 location, location_ambiguous, attrs_expire_at)
@@ -781,7 +802,8 @@ impl PgEntityStore {
                location_ambiguous = EXCLUDED.location_ambiguous,
                attrs_expire_at = EXCLUDED.attrs_expire_at,
                version = 1
-             WHERE entities.expires_at IS NOT NULL AND entities.expires_at <= now()",
+             WHERE entities.expires_at IS NOT NULL AND entities.expires_at <= now()
+             RETURNING created_at::text",
         )
         .bind(tenant.as_str())
         .bind(id)
@@ -794,10 +816,13 @@ impl PgEntityStore {
         .bind(&e.location)
         .bind(e.location_ambiguous)
         .bind(&e.attrs_expire)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?
-        .rows_affected();
-        if done == 1 && self.outbox_on() {
+        .map(|r| ChangeVersion {
+            incarnation: r.get(0),
+            version: 1,
+        });
+        if let (Some(v), true) = (&created, self.outbox_on()) {
             enqueue_change(
                 &mut tx,
                 tenant,
@@ -806,13 +831,13 @@ impl PgEntityStore {
                 &e.types,
                 None,
                 Some(doc),
-                1,
-                &e.created,
+                v.version,
+                &v.incarnation,
             )
             .await?;
         }
         tx.commit().await?;
-        Ok(done == 1)
+        Ok(created)
     }
 
     pub async fn get(&self, tenant: &TenantId, id: &str) -> Result<Option<Value>, sqlx::Error> {
@@ -1010,6 +1035,16 @@ impl PgEntityStore {
     /// Returns the deleted document (the before-image, captured in the same
     /// transaction as the DELETE — never re-read outside it), `None` = absent.
     pub async fn delete(&self, tenant: &TenantId, id: &str) -> Result<Option<Value>, sqlx::Error> {
+        Ok(self.delete_stamped(tenant, id).await?.map(|(prev, _)| prev))
+    }
+
+    /// [`Self::delete`] with the delete's [`ChangeVersion`]: one past the
+    /// deleted row's version, in its incarnation.
+    pub async fn delete_stamped(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<(Value, ChangeVersion)>, sqlx::Error> {
         let mut tx = super::begin(&self.pool).await?;
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         // 4.22: an already-expired row is invalid, so deleting it is a
@@ -1037,12 +1072,12 @@ impl PgEntityStore {
                     &types,
                     Some(&prev),
                     None,
-                    r.get::<i64, _>(2),
+                    deleted_version(r).version,
                     r.get::<&str, _>(3),
                 )
                 .await?;
             }
-            prev_out = Some(prev);
+            prev_out = Some((prev, deleted_version(r)));
         }
         tx.commit().await?;
         Ok(prev_out)
@@ -1064,6 +1099,19 @@ impl PgEntityStore {
         id: &str,
         keep: &(dyn for<'v> Fn(&'v Value) -> bool + Sync),
     ) -> Result<Option<Value>, sqlx::Error> {
+        Ok(self
+            .delete_if_stamped(tenant, id, keep)
+            .await?
+            .map(|(prev, _)| prev))
+    }
+
+    /// [`Self::delete_if`] with the delete's [`ChangeVersion`].
+    pub async fn delete_if_stamped(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        keep: &(dyn for<'v> Fn(&'v Value) -> bool + Sync),
+    ) -> Result<Option<(Value, ChangeVersion)>, sqlx::Error> {
         let mut tx = super::begin(&self.pool).await?;
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         let row = sqlx::query(
@@ -1094,13 +1142,14 @@ impl PgEntityStore {
                 &types,
                 Some(&prev),
                 None,
-                r.get::<i64, _>(2),
+                deleted_version(r).version,
                 r.get::<&str, _>(3),
             )
             .await?;
         }
+        let version = deleted_version(r);
         tx.commit().await?;
-        Ok(Some(prev))
+        Ok(Some((prev, version)))
     }
 
     /// Query pushdown. The predicates that compile EXACTLY go to
@@ -1272,7 +1321,9 @@ impl PgEntityStore {
                 None => decided = false,
             }
             if unlocated(node, f.expand) {
-                wheres.push("location IS NULL".to_owned());
+                // a row holding an expired instance (its `location` one,
+                // maybe) reaches the exact predicate, which reads it live
+                wheres.push("(location IS NULL OR attrs_expire_at < now())".to_owned());
             }
             if let Some(name) = named(node, f.expand) {
                 binds.push(Bind::Text(name.to_owned()));
@@ -1510,22 +1561,28 @@ impl PgEntityStore {
     /// 4.22 at the entity level is in the statement, so a full page is a
     /// full page: the caller reads a short page as the end of the tenant,
     /// and a filter applied after the LIMIT would end the walk early.
+    ///
+    /// `now` is the 4.22 instant the caller strips expired instances at: the
+    /// statement judges the Entities by it too, so a document it admits is
+    /// never dropped afterwards (a short page reads as the end of a walk).
     pub async fn list_page(
         &self,
         tenant: &TenantId,
         after: Option<&str>,
         limit: i64,
+        now: &str,
     ) -> Result<Vec<Value>, sqlx::Error> {
         let mut tx = super::begin(&self.pool).await?;
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         let rows = sqlx::query(
             "SELECT entity FROM entities WHERE tenant_id = $1 AND id > $2
-                   AND (expires_at IS NULL OR expires_at > now())
+                   AND (expires_at IS NULL OR expires_at > $4::timestamptz)
              ORDER BY id LIMIT $3",
         )
         .bind(tenant.as_str())
         .bind(after.unwrap_or(""))
         .bind(limit)
+        .bind(now)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1535,11 +1592,13 @@ impl PgEntityStore {
     /// One id-ordered `LIMIT`/`OFFSET` window of the Tenant's live Entities
     /// and their count, in one snapshot: the window bounds the read, so no
     /// row ceiling applies (`CurrentStateDriver::list_slice`).
+    /// `now` as in [`Self::list_page`].
     pub async fn list_slice(
         &self,
         tenant: &TenantId,
         offset: i64,
         limit: i64,
+        now: &str,
     ) -> Result<(Vec<Value>, i64), sqlx::Error> {
         let mut tx = super::begin(&self.pool).await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -1548,19 +1607,21 @@ impl PgEntityStore {
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         let rows = sqlx::query(
             "SELECT entity FROM entities WHERE tenant_id = $1
-                   AND (expires_at IS NULL OR expires_at > now())
+                   AND (expires_at IS NULL OR expires_at > $4::timestamptz)
              ORDER BY id LIMIT $2 OFFSET $3",
         )
         .bind(tenant.as_str())
         .bind(limit)
         .bind(offset)
+        .bind(now)
         .fetch_all(&mut *tx)
         .await?;
         let total: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM entities WHERE tenant_id = $1
-                   AND (expires_at IS NULL OR expires_at > now())",
+                   AND (expires_at IS NULL OR expires_at > $2::timestamptz)",
         )
         .bind(tenant.as_str())
+        .bind(now)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1585,12 +1646,27 @@ impl PgEntityStore {
         id: &str,
         f: impl FnOnce(&mut Value) -> Result<T, E>,
     ) -> Result<Option<Result<T, E>>, sqlx::Error> {
+        Ok(self
+            .mutate_stamped(tenant, id, f)
+            .await?
+            .map(|r| r.map(|(t, _)| t)))
+    }
+
+    /// [`Self::mutate`] with the version the write left, read under its
+    /// row lock.
+    pub async fn mutate_stamped<T, E>(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        f: impl FnOnce(&mut Value) -> Result<T, E>,
+    ) -> Result<Option<Result<(T, ChangeVersion), E>>, sqlx::Error> {
         let mut tx = super::begin(&self.pool).await?;
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         // 4.22: an expired row is invalid, so a patch of it is a 404 —
         // the same answer the retrieve it would follow already gives.
         let row = sqlx::query(
-            "SELECT entity FROM entities WHERE tenant_id = $1 AND id = $2
+            "SELECT entity, version, created_at::text FROM entities
+              WHERE tenant_id = $1 AND id = $2
                AND (expires_at IS NULL OR expires_at > now()) FOR NO KEY UPDATE",
         )
         .bind(tenant.as_str())
@@ -1602,8 +1678,21 @@ impl PgEntityStore {
             return Ok(None);
         };
         let mut doc: Value = row.get(0);
-        let before = self.outbox_on().then(|| doc.clone());
+        let before = doc.clone();
         match f(&mut doc) {
+            // A closure that left the document as it was writes nothing: no
+            // version bump and no outbox event, as the change hook and
+            // `batch_mutate_stamped` already treat it.
+            Ok(t) if doc == before => {
+                tx.commit().await?;
+                Ok(Some(Ok((
+                    t,
+                    ChangeVersion {
+                        version: row.get(1),
+                        incarnation: row.get(2),
+                    },
+                ))))
+            }
             Ok(t) => {
                 let e = extract(&doc);
                 let updated = sqlx::query(
@@ -1630,14 +1719,14 @@ impl PgEntityStore {
                 .bind(&e.attrs_expire)
                 .fetch_one(&mut *tx)
                 .await?;
-                if let Some(before) = &before {
+                if self.outbox_on() {
                     enqueue_change(
                         &mut tx,
                         tenant,
                         "update",
                         id,
                         &e.types,
-                        Some(before),
+                        Some(&before),
                         Some(&doc),
                         updated.get::<i64, _>(0),
                         updated.get::<&str, _>(1),
@@ -1645,7 +1734,13 @@ impl PgEntityStore {
                     .await?;
                 }
                 tx.commit().await?;
-                Ok(Some(Ok(t)))
+                Ok(Some(Ok((
+                    t,
+                    ChangeVersion {
+                        version: updated.get(0),
+                        incarnation: updated.get(1),
+                    },
+                ))))
             }
             Err(e) => {
                 tx.rollback().await?;
@@ -1671,6 +1766,20 @@ impl PgEntityStore {
         tenant: &TenantId,
         items: &[(String, Value)],
     ) -> Result<Vec<bool>, sqlx::Error> {
+        Ok(self
+            .batch_create_stamped(tenant, items)
+            .await?
+            .into_iter()
+            .map(|v| v.is_some())
+            .collect())
+    }
+
+    /// [`Self::batch_create`] with each created row's [`ChangeVersion`].
+    pub async fn batch_create_stamped(
+        &self,
+        tenant: &TenantId,
+        items: &[(String, Value)],
+    ) -> Result<Vec<Option<ChangeVersion>>, sqlx::Error> {
         let mut seen = std::collections::HashSet::new();
         let mut payload = Vec::new();
         for (id, doc) in items {
@@ -1713,19 +1822,24 @@ impl PgEntityStore {
                     attrs_expire_at = EXCLUDED.attrs_expire_at,
                     version = 1
              WHERE entities.expires_at IS NOT NULL AND entities.expires_at <= now()
-             RETURNING id",
+             RETURNING id, created_at::text",
         )
         .bind(tenant.as_str())
         .bind(Value::Array(payload))
         .fetch_all(&mut *tx)
         .await?;
-        let created_now: std::collections::HashSet<String> =
-            rows.into_iter().map(|r| r.get::<String, _>(0)).collect();
+        let mut created_now: std::collections::HashMap<String, String> = rows
+            .into_iter()
+            .map(|r| (r.get::<String, _>(0), r.get::<String, _>(1)))
+            .collect();
         if self.outbox_on() {
             let mut seen_ev = std::collections::HashSet::new();
             let mut events = Vec::new();
             for (id, doc) in items {
-                if created_now.contains(id.as_str()) && seen_ev.insert(id.as_str()) {
+                let Some(incarnation) = created_now.get(id.as_str()) else {
+                    continue;
+                };
+                if seen_ev.insert(id.as_str()) {
                     let e = extract(doc);
                     events.push(change_event(
                         tenant,
@@ -1735,18 +1849,24 @@ impl PgEntityStore {
                         None,
                         Some(doc),
                         1,
-                        &e.created,
+                        incarnation,
                     ));
                 }
             }
             super::outbox::enqueue_many(&mut tx, tenant, &events).await?;
         }
         tx.commit().await?;
-        let mut created = created_now;
         // consume-once: a duplicate of a created id still reports false
         Ok(items
             .iter()
-            .map(|(id, _)| created.remove(id.as_str()))
+            .map(|(id, _)| {
+                created_now
+                    .remove(id.as_str())
+                    .map(|incarnation| ChangeVersion {
+                        incarnation,
+                        version: 1,
+                    })
+            })
             .collect())
     }
 
@@ -1762,6 +1882,20 @@ impl PgEntityStore {
         tenant: &TenantId,
         ids: &[String],
     ) -> Result<Vec<(String, Value)>, sqlx::Error> {
+        Ok(self
+            .batch_delete_stamped(tenant, ids)
+            .await?
+            .into_iter()
+            .map(|(id, prev, _)| (id, prev))
+            .collect())
+    }
+
+    /// [`Self::batch_delete`] with each delete's [`ChangeVersion`].
+    pub async fn batch_delete_stamped(
+        &self,
+        tenant: &TenantId,
+        ids: &[String],
+    ) -> Result<Vec<(String, Value, ChangeVersion)>, sqlx::Error> {
         let mut tx = super::begin(&self.pool).await?;
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         let rows = sqlx::query(
@@ -1787,7 +1921,7 @@ impl PgEntityStore {
                         &types,
                         Some(&prev),
                         None,
-                        r.get::<i64, _>(3),
+                        r.get::<i64, _>(3).saturating_add(1),
                         r.get::<&str, _>(4),
                     )
                 })
@@ -1796,8 +1930,14 @@ impl PgEntityStore {
         }
         tx.commit().await?;
         Ok(rows
-            .into_iter()
-            .map(|r| (r.get::<String, _>(0), r.get::<Value, _>(1)))
+            .iter()
+            .map(|r| {
+                let v = ChangeVersion {
+                    incarnation: r.get(4),
+                    version: r.get::<i64, _>(3).saturating_add(1),
+                };
+                (r.get::<String, _>(0), r.get::<Value, _>(1), v)
+            })
             .collect())
     }
 
@@ -1821,9 +1961,61 @@ impl PgEntityStore {
         tenant: &TenantId,
         items: &[(String, Value)],
     ) -> Result<Vec<(bool, Option<Value>)>, sqlx::Error> {
+        Ok(self
+            .batch_upsert_replace_stamped(tenant, items)
+            .await?
+            .into_iter()
+            .map(|(created, prev, _)| (created, prev))
+            .collect())
+    }
+
+    /// [`Self::batch_upsert_replace`] with each written row's
+    /// [`ChangeVersion`].
+    pub async fn batch_upsert_replace_stamped(
+        &self,
+        tenant: &TenantId,
+        items: &[(String, Value)],
+    ) -> Result<Vec<(bool, Option<Value>, Option<ChangeVersion>)>, sqlx::Error> {
+        let tx = self.begin_batch().await?;
+        self.upsert_replace_in(tx, tenant, items).await
+    }
+
+    /// One Entity upserted in REPLACE semantics in ONE statement under its
+    /// row lock: (created?, the before-image, the version it left). The
+    /// single-item form of [`Self::batch_upsert_replace_stamped`] on the
+    /// ordinary pool: a replace that misses, a create that loses and a
+    /// second replace would be three transactions a concurrent delete can
+    /// fall between.
+    pub async fn upsert_replace_stamped(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        doc: &Value,
+    ) -> Result<(bool, Option<Value>, ChangeVersion), sqlx::Error> {
+        let tx = super::begin(&self.pool).await?;
+        let items = [(id.to_owned(), doc.clone())];
+        let (created, prev, version) = self
+            .upsert_replace_in(tx, tenant, &items)
+            .await?
+            .pop()
+            .ok_or(sqlx::Error::RowNotFound)?;
+        Ok((created, prev, version.ok_or(sqlx::Error::RowNotFound)?))
+    }
+
+    async fn upsert_replace_in(
+        &self,
+        mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+        tenant: &TenantId,
+        items: &[(String, Value)],
+    ) -> Result<Vec<(bool, Option<Value>, Option<ChangeVersion>)>, sqlx::Error> {
         let mut seen = std::collections::HashSet::new();
         let mut payload = Vec::new();
         let mut ids = Vec::new();
+        // the first item of each id with its types, for the outbox events:
+        // one map, not a scan of the items per returned row
+        let outbox = self.outbox_on();
+        let mut firsts: std::collections::HashMap<&str, (&Value, Vec<String>)> =
+            std::collections::HashMap::new();
         for (id, doc) in items {
             if seen.insert(id.as_str()) {
                 let e = extract(doc);
@@ -1834,9 +2026,11 @@ impl PgEntityStore {
                     "location": e.location, "loc_ambiguous": e.location_ambiguous,
                     "attrs_expire": e.attrs_expire,
                 }));
+                if outbox {
+                    firsts.insert(id.as_str(), (doc, e.types));
+                }
             }
         }
-        let mut tx = self.begin_batch().await?;
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         crate::store::pg::claim_tenant(&mut tx, tenant).await?;
         // lock + before-images in one statement (ordered: stable lock order)
@@ -1896,41 +2090,42 @@ impl PgEntityStore {
         .bind(Value::Array(payload))
         .fetch_all(&mut *tx)
         .await?;
-        let mut created: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut created: std::collections::HashMap<String, (bool, ChangeVersion)> =
+            std::collections::HashMap::new();
         let mut events = Vec::new();
         for r in &rows {
             let id: String = r.get(0);
             let inserted: bool = r.get(1);
+            let version = ChangeVersion {
+                version: r.get(2),
+                incarnation: r.get(3),
+            };
             // the id came out of `items`, so the lookup answers; an
             // outbox row for a document that is not there would carry no
             // payload, so there is nothing to emit either way
-            if let (true, Some(doc)) = (
-                self.outbox_on(),
-                items.iter().find(|(i, _)| *i == id).map(|(_, d)| d),
-            ) {
-                let e = extract(doc);
+            if let Some((doc, types)) = firsts.get(id.as_str()) {
                 events.push(change_event(
                     tenant,
                     if inserted { "create" } else { "update" },
                     &id,
-                    &e.types,
+                    types,
                     prevs.get(&id),
                     Some(doc),
                     r.get::<i64, _>(2),
                     r.get::<&str, _>(3),
                 ));
             }
-            created.insert(id, inserted);
+            created.insert(id, (inserted, version));
         }
         super::outbox::enqueue_many(&mut tx, tenant, &events).await?;
         tx.commit().await?;
         Ok(items
             .iter()
             .map(|(id, _)| {
-                (
-                    created.get(id).copied().unwrap_or(false),
-                    prevs.get(id).cloned(),
-                )
+                let (inserted, version) = created
+                    .get(id)
+                    .map_or((false, None), |(c, v)| (*c, Some(v.clone())));
+                (inserted, prevs.get(id).cloned(), version)
             })
             .collect())
     }
@@ -1945,8 +2140,25 @@ impl PgEntityStore {
         &self,
         tenant: &TenantId,
         ids: &[String],
-        mut f: impl FnMut(&str, &mut Value) -> Result<(), E>,
+        f: impl FnMut(&str, &mut Value) -> Result<(), E>,
     ) -> Result<Vec<Option<Result<(), E>>>, sqlx::Error> {
+        Ok(self.batch_mutate_stamped(tenant, ids, f).await?.0)
+    }
+
+    /// [`Self::batch_mutate`] with the [`ChangeVersion`] of each row written.
+    #[allow(clippy::type_complexity)] // the plain results and their versions
+    pub async fn batch_mutate_stamped<E>(
+        &self,
+        tenant: &TenantId,
+        ids: &[String],
+        mut f: impl FnMut(&str, &mut Value) -> Result<(), E>,
+    ) -> Result<
+        (
+            Vec<Option<Result<(), E>>>,
+            std::collections::HashMap<String, ChangeVersion>,
+        ),
+        sqlx::Error,
+    > {
         let mut tx = self.begin_batch().await?;
         crate::store::pg::set_tenant(&mut tx, tenant).await?;
         let rows = sqlx::query(
@@ -2014,6 +2226,7 @@ impl PgEntityStore {
                 })
             })
             .collect();
+        let mut versions = std::collections::HashMap::new();
         if !payload.is_empty() {
             let updated = sqlx::query(
                 "UPDATE entities t SET
@@ -2038,21 +2251,24 @@ impl PgEntityStore {
             .bind(Value::Array(payload))
             .fetch_all(&mut *tx)
             .await?;
+            versions = updated
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.get::<String, _>(0),
+                        ChangeVersion {
+                            version: r.get(1),
+                            incarnation: r.get(2),
+                        },
+                    )
+                })
+                .collect();
             if self.outbox_on() {
-                let meta: std::collections::HashMap<String, (i64, String)> = updated
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.get::<String, _>(0),
-                            (r.get::<i64, _>(1), r.get::<String, _>(2)),
-                        )
-                    })
-                    .collect();
                 let events: Vec<Value> = changed
                     .iter()
                     .filter_map(|(id, before, after)| {
                         let e = extract(after);
-                        let (version, incarnation) = meta.get(id)?;
+                        let v = versions.get(id)?;
                         Some(change_event(
                             tenant,
                             "update",
@@ -2060,8 +2276,8 @@ impl PgEntityStore {
                             &e.types,
                             Some(before),
                             Some(after),
-                            *version,
-                            incarnation,
+                            v.version,
+                            &v.incarnation,
                         ))
                     })
                     .collect();
@@ -2069,7 +2285,7 @@ impl PgEntityStore {
             }
         }
         tx.commit().await?;
-        Ok(results)
+        Ok((results, versions))
     }
 
     /// Current row version (test hook for the version-monotonicity assertions).
@@ -2133,7 +2349,7 @@ pub(super) async fn prune_expired_current(
             let id: String = r.get(0);
             let mut doc: Value = r.get(1);
             let now: String = r.get(2);
-            crate::store::mem::prune_expired_instances(&mut doc, &now);
+            antares_store::filter::strip_expired_instances(&mut doc, &now);
             let e = extract(&doc);
             let rewritten = sqlx::query(
                 "UPDATE entities SET entity = $3,
@@ -2333,7 +2549,7 @@ mod tests {
             "SELECT id FROM entity_values WHERE tenant_id = $1 AND attr = ANY($2) LIMIT $3"
         );
         assert!(matches!(p.binds.get(1), Some(Bind::TextArr(v)) if v.as_slice() == attrs));
-        for own in OWN_MEMBERS {
+        for own in antares_model::ENTITY_META_KEYS {
             let attrs = ["https://x/a".to_owned(), (*own).to_owned()];
             assert!(attrs_probe(&tenant, &attrs).is_none(), "{own}");
         }
@@ -2511,6 +2727,39 @@ mod tests {
         assert_eq!(
             ev(Some(&a), Some(&ids)),
             json!(["https://a/x", "https://a/y"])
+        );
+    }
+
+    /// `changed_attrs` costs one pass over each image: an entity with many
+    /// attributes is diffed in time linear in their count, inside the write
+    /// transaction that holds the row lock.
+    #[test]
+    fn changed_attrs_is_linear_in_the_attribute_count() {
+        let mut o = serde_json::Map::new();
+        o.insert("id".into(), json!("urn:e"));
+        let n = 50_000usize;
+        for i in 0..n {
+            o.insert(format!("https://a/a{i:07}"), json!([{"value": 1}]));
+        }
+        let doc = Value::Object(o);
+        let start = std::time::Instant::now();
+        let ev = change_event(
+            &TenantId::default(),
+            "create",
+            "urn:e",
+            &[],
+            None,
+            Some(&doc),
+            1,
+            "inc",
+        );
+        let took = start.elapsed();
+        assert_eq!(ev["changed_attrs"].as_array().map(Vec::len), Some(n));
+        // a single pass takes milliseconds; the pairwise scan took tens of
+        // seconds here, so the margin absorbs any slow CI host
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "diffing {n} attributes took {took:?}"
         );
     }
 

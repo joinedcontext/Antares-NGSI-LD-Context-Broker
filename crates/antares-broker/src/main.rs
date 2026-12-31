@@ -60,12 +60,18 @@ const KNOWN_KEYS: &[&str] = &[
     // Host names that may still resolve to a private address while the wall
     // is armed: the in-cluster peers; never loopback or metadata.
     "ANTARES_EGRESS_PRIVATE_HOSTS",
+    // Bound on one whole @context resolution (every fetch it makes and
+    // their permit waits); default 30 000 ms, past it LdContextNotAvailable.
+    "ANTARES_CONTEXT_RESOLVE_TIMEOUT_MS",
     // Refuse to start when the DB role bypasses RLS (production gate;
     // default off so the dev/ETSI superuser stack still boots).
     "ANTARES_REQUIRE_RLS",
     // Temporal retention horizon in days; absent = keep forever (a
     // maintenance job must never default to dropping data).
     "ANTARES_TEMPORAL_RETENTION_DAYS",
+    // Most instances one Attribute's history keeps in the memory/file store
+    // (default 10 000, 0 = no cap): its whole history is one document.
+    "ANTARES_MEM_MAX_INSTANCES",
     // a value older than the current one goes to history only
     // (`on`); off keeps NGSI-LD's last-write-wins.
     "ANTARES_HISTORY_BACKFILL",
@@ -109,6 +115,13 @@ const KNOWN_KEYS: &[&str] = &[
     // Stream/KV replication factor on a clustered JetStream (3 for
     // the reference manifests' R3; default 1 for single-node).
     "ANTARES_NATS_REPLICAS",
+    // NATS client authentication beside user:password in the URL: a
+    // credentials file, the CA for the server certificate, a client
+    // certificate and key for mutual TLS.
+    "ANTARES_NATS_CREDS_FILE",
+    "ANTARES_NATS_CA_FILE",
+    "ANTARES_NATS_CERT_FILE",
+    "ANTARES_NATS_KEY_FILE",
     // OTLP/HTTP span export endpoint (e.g. http://collector:4318/v1/traces);
     // unset = no OTLP anywhere.
     "ANTARES_OTLP_ENDPOINT",
@@ -231,17 +244,76 @@ fn parse_sweep_secs(raw: Option<&str>) -> Result<u64, String> {
     }
 }
 
-/// An explicitly-off switch value, whatever the operator's spelling. Used by
-/// the knobs where the DEFAULT is off, so that only an off value keeps them
-/// off and a typo cannot silently disable a security control.
-fn is_off(v: &str) -> bool {
-    let v = v.trim();
-    v.is_empty()
-        || v == "0"
-        || v.eq_ignore_ascii_case("false")
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("no")
+/// ANTARES_MEM_MAX_INSTANCES: the most instances one Attribute's history
+/// keeps in the memory/file store. Absent = 10 000, `0` = no cap; anything
+/// that is not a non-negative integer is fatal, like every other bound.
+fn parse_mem_max_instances(raw: Option<&str>) -> Result<usize, String> {
+    match raw {
+        None => Ok(10_000),
+        Some(v) => v.trim().parse::<usize>().map_err(|_| {
+            format!("ANTARES_MEM_MAX_INSTANCES must be a non-negative integer, got {v:?}")
+        }),
+    }
 }
+
+/// The one boot warning a memory/file history gets: no retention job
+/// prunes it (ANTARES_TEMPORAL_RETENTION_DAYS runs on Postgres history), so
+/// it grows until the per-Attribute cap stops it — or, uncapped, until every
+/// append rewrites a document the size of the whole history. `None` for any
+/// other history backend.
+fn mem_history_warning(history: Option<&str>, cap: usize) -> Option<String> {
+    let mem = history
+        .and_then(|h| h.parse::<antares_sql::StoreMode>().ok())
+        .is_some_and(|m| {
+            matches!(
+                m,
+                antares_sql::StoreMode::Memory | antares_sql::StoreMode::File
+            )
+        });
+    if !mem {
+        return None;
+    }
+    let retention = if std::env::var_os("ANTARES_TEMPORAL_RETENTION_DAYS").is_some() {
+        "ANTARES_TEMPORAL_RETENTION_DAYS does not prune it (it applies to Postgres history)"
+    } else {
+        "nothing prunes it (ANTARES_TEMPORAL_RETENTION_DAYS is unset, and applies to Postgres \
+         history only)"
+    };
+    Some(if cap == 0 {
+        format!(
+            "temporal history lives in the memory/file store and {retention}; with \
+             ANTARES_MEM_MAX_INSTANCES=0 it is uncapped, and every append rewrites the Entity's \
+             whole history under the store's single write lock"
+        )
+    } else {
+        format!(
+            "temporal history lives in the memory/file store and {retention}: an Attribute that \
+             reaches {cap} instances (ANTARES_MEM_MAX_INSTANCES) records no more, temporal API \
+             writes past it are refused and Entity writes stop extending its history"
+        )
+    })
+}
+
+/// An on/off switch of the environment, read by the one grammar every
+/// `ANTARES_*` switch shares ([`antares_model::parse_switch`]): unset or
+/// empty is `default`, an unknown spelling is an error naming the key.
+fn switch(key: &str, default: bool) -> Result<bool, String> {
+    antares_model::parse_switch(key, std::env::var(key).ok().as_deref(), default)
+}
+
+/// The on/off switches this process reads, each with its default: parsed
+/// at the very start, so an unknown spelling fails the process before
+/// anything (the telemetry stack included) runs on a guess.
+const SWITCHES: &[(&str, bool)] = &[
+    ("ANTARES_TELEMETRY", false),
+    ("ANTARES_REQUIRE_RLS", false),
+    ("ANTARES_ALLOW_SHARED_LOCAL", false),
+    ("ANTARES_PG_BATCH_ASYNC_COMMIT", false),
+    ("ANTARES_OUTBOX_DRAIN", true),
+    ("ANTARES_EGRESS_ALLOW_PRIVATE", true),
+    ("ANTARES_MIGRATE", true),
+    ("ANTARES_TEMPORAL_DEDUP", true),
+];
 
 /// ANTARES_METRICS_PORT: unset or empty is no metrics listener; a port is
 /// one that differs from the API port (both binds would fail, the second
@@ -319,6 +391,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `client_builder`, which a dependency does not call.
     antares_jsonld::install_crypto_provider();
 
+    for (key, default) in SWITCHES {
+        switch(key, *default)?;
+    }
+
     // Tracing (fmt + env-gated OTLP [+ console feature]) and, with the
     // `telemetry` feature, the Prometheus recorder rendering /q/metrics.
     let metrics_render = telemetry::init()?;
@@ -349,6 +425,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sweep_secs = parse_sweep_secs(std::env::var("ANTARES_SWEEP_SECS").ok().as_deref())?;
     // Same: validated here, read again where the state is built.
     antares_api::DeliveryPolicy::from_env()?;
+    // The request and delivery caps are read lazily at first use, where a
+    // malformed value could only fall back to the default.
+    antares_api::bounds::check_counts()?;
     let drain_delay = shutdown::drain_delay()?;
     let drain_deadline = shutdown::drain_deadline()?;
     // Validated here so a typo fails startup; the value itself is read again
@@ -391,8 +470,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bus_mode = std::env::var("ANTARES_BUS").unwrap_or_else(|_| "local".into());
     if bus_mode == "local"
         && shared_state(&store_name)
-        && !std::env::var("ANTARES_ALLOW_SHARED_LOCAL")
-            .is_ok_and(|v| matches!(v.as_str(), "1" | "true"))
+        && !switch("ANTARES_ALLOW_SHARED_LOCAL", false)?
     {
         return Err(format!(
             "ANTARES_BUS=local with ANTARES_STORE={store_name} double-fires notifications when \
@@ -403,12 +481,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
+    // The values `run` needs, each parsed and fatal here, before a store
+    // connection or a migration runs.
+    let roles = wiring::Roles::parse(&roles).map_err(|e| format!("ANTARES_ROLES: {e}"))?;
+    let history = temporal_choice(
+        &store_name,
+        std::env::var("ANTARES_TEMPORAL").ok().as_deref(),
+    )?;
+    check_bus(&bus_mode, roles, &store_name, &history)?;
+    let temporal_record: antares_api::TemporalRecord = std::env::var("ANTARES_TEMPORAL_RECORD")
+        .as_deref()
+        .unwrap_or("all")
+        .parse()?;
+    let retention = parse_retention_days(
+        std::env::var("ANTARES_TEMPORAL_RETENTION_DAYS")
+            .ok()
+            .as_deref(),
+    )?;
+    let header_read_timeout = parse_header_read_timeout(
+        std::env::var("ANTARES_HEADER_READ_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )?;
+    let max_connections = max_connections()?;
+    // a trust bundle that widens nothing fails the start, not every
+    // private-CA egress after it
+    antares_jsonld::check_extra_ca_file()?;
+
     runtime()?.block_on(async {
-        let drivers = build_drivers(&store_name).await?;
+        let drivers = build_drivers(&store_name, history).await?;
         run(
             port,
             host_alias,
             roles,
+            bus_mode,
+            temporal_record,
+            retention,
+            header_read_timeout,
+            max_connections,
             drivers.store,
             drivers.temporal,
             store_name,
@@ -440,23 +550,21 @@ fn parse_pg_statement_timeout(raw: Option<&str>) -> Result<std::time::Duration, 
 }
 
 /// ANTARES_PG_BATCH_ASYNC_COMMIT → batch writes commit asynchronously:
-/// absent or an off value = no; `1`/`true`/`on`/`yes` = yes;
-/// anything else is fatal, so a typo never silently picks a durability.
+/// absent or an off value = no, an on value = yes; anything else is fatal,
+/// so a typo never silently picks a durability.
 fn parse_pg_batch_async_commit(raw: Option<&str>) -> Result<bool, String> {
-    match raw.map(str::trim) {
-        None => Ok(false),
-        Some(v) if is_off(v) => Ok(false),
-        Some(v)
-            if v == "1"
-                || ["true", "on", "yes"]
-                    .iter()
-                    .any(|o| v.eq_ignore_ascii_case(o)) =>
-        {
-            Ok(true)
+    antares_model::parse_switch("ANTARES_PG_BATCH_ASYNC_COMMIT", raw, false)
+}
+
+/// ANTARES_SECRET_KEY: the key that seals the notification credentials, in
+/// the Pg store and in the bus KV mirror. Unset or blank is none; a value
+/// that is no key is fatal, and the error never echoes it.
+fn secret_key() -> Result<Option<antares_sql::store::pg::seal::SecretKey>, String> {
+    match std::env::var("ANTARES_SECRET_KEY") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            antares_sql::store::pg::seal::SecretKey::from_base64(&raw).map(Some)
         }
-        Some(v) => Err(format!(
-            "ANTARES_PG_BATCH_ASYNC_COMMIT must be true or false (got {v:?})"
-        )),
+        _ => Ok(None),
     }
 }
 
@@ -658,13 +766,15 @@ fn policy_engine(raw: Option<&str>) -> Result<(&'static str, PolicyCtor), String
 /// OperationNotSupported 422, Table 6.3.2-1; the recorder produces
 /// nothing), and a different backend name builds a second store used only
 /// through its temporal half.
-async fn build_drivers(store_name: &str) -> Result<Drivers, Box<dyn std::error::Error>> {
+async fn build_drivers(
+    store_name: &str,
+    choice: TemporalChoice,
+) -> Result<Drivers, Box<dyn std::error::Error>> {
     let built = build_store(store_name, false).await?;
     // Every pg half gets the maintenance job: partitions, retention and the
     // 4.22 reap belong to whichever database holds the history.
     let mut maintenance = Vec::from_iter(built.maintenance);
-    let raw = std::env::var("ANTARES_TEMPORAL").ok();
-    let (temporal, temporal_name) = match temporal_choice(store_name, raw.as_deref())? {
+    let (temporal, temporal_name) = match choice {
         TemporalChoice::SameAsStore => {
             let name = built.temporal.supported().then(|| store_name.to_owned());
             (built.temporal.clone(), name)
@@ -674,18 +784,55 @@ async fn build_drivers(store_name: &str) -> Result<Drivers, Box<dyn std::error::
                 as std::sync::Arc<dyn antares_store::TemporalDriver>,
             None,
         ),
+        // Both Postgres modes read ANTARES_DATABASE_URL: the "second" store
+        // is the same database. A second pool doubled the connections, ran
+        // the migrations twice and a second maintenance job on it; the
+        // store's own instance records the history instead, once the
+        // database has the shape the history mode asks for.
+        TemporalChoice::Second(name) if shared_state(store_name) && shared_state(&name) => {
+            if let (Ok(mode), Some((_, backend))) =
+                (name.parse::<antares_sql::StoreMode>(), maintenance.first())
+            {
+                check_temporal_shape(mode, *backend)?;
+            }
+            (built.temporal.clone(), Some(name))
+        }
         TemporalChoice::Second(name) => {
             let second = build_store(&name, true).await?;
             maintenance.extend(second.maintenance);
             (second.temporal, Some(name))
         }
     };
+    let cap = parse_mem_max_instances(std::env::var("ANTARES_MEM_MAX_INSTANCES").ok().as_deref())?;
+    if let Some(w) = mem_history_warning(temporal_name.as_deref(), cap) {
+        tracing::warn!("{w}");
+    }
     Ok(Drivers {
         store: built.store,
         temporal,
         maintenance,
         temporal_name,
     })
+}
+
+/// Never silently fall back: timescale mode on a database that is not
+/// hypertable-shaped is a config error, not a downgrade (the extension was
+/// missing at first boot, or installed only after the migrations ran).
+fn check_temporal_shape(
+    mode: antares_sql::StoreMode,
+    backend: antares_sql::store::pg::maintenance::TemporalBackend,
+) -> Result<(), String> {
+    use antares_sql::store::pg::maintenance::TemporalBackend;
+    if mode == antares_sql::StoreMode::Timescale && backend != TemporalBackend::Hypertable {
+        return Err(format!(
+            "timescale requested (ANTARES_STORE or ANTARES_TEMPORAL) but \
+             attr_instances is {backend:?} — the timescaledb extension was \
+             not CREATEd when the migrations first ran. Install it in a fresh \
+             database (CREATE EXTENSION timescaledb before first boot) or use \
+             postgres"
+        ));
+    }
+    Ok(())
 }
 
 /// The two storage seams a running broker holds, and what the maintenance
@@ -772,8 +919,9 @@ async fn build_builtin(
     use antares_sql::store::pg::maintenance::TemporalBackend;
     use antares_sql::store::Store;
     use antares_sql::StoreMode;
+    let cap = parse_mem_max_instances(std::env::var("ANTARES_MEM_MAX_INSTANCES").ok().as_deref())?;
     match mode {
-        StoreMode::Memory => Ok((AnyStore::Mem(Store::default()), None)),
+        StoreMode::Memory => Ok((AnyStore::Mem(Store::default()).max_instances(cap), None)),
         StoreMode::File => {
             let dir = std::env::var("ANTARES_DATA_DIR").map_err(|_| {
                 "ANTARES_STORE=file requires ANTARES_DATA_DIR (a mounted volume — data \
@@ -781,7 +929,10 @@ async fn build_builtin(
             })?;
             let dir = std::path::PathBuf::from(dir);
             warn_if_not_mount_point(&dir);
-            Ok((AnyStore::Mem(Store::open_file(&dir)?), None))
+            Ok((
+                AnyStore::Mem(Store::open_file(&dir)?).max_instances(cap),
+                None,
+            ))
         }
         StoreMode::Postgres | StoreMode::Timescale => {
             // The URL carries the database password: held as a Secret so no
@@ -806,12 +957,7 @@ async fn build_builtin(
             )?;
             // read before the pool opens, so a bad key fails the boot
             // before any connection exists; never echoed.
-            let mut secret_key = match std::env::var("ANTARES_SECRET_KEY") {
-                Ok(raw) if !raw.trim().is_empty() => {
-                    Some(antares_sql::store::pg::seal::SecretKey::from_base64(&raw)?)
-                }
-                _ => None,
-            };
+            let mut secret_key = secret_key()?;
             // The DB container may still be booting — bounded retry, then die.
             let mut last = String::new();
             for _ in 0..30 {
@@ -831,20 +977,7 @@ async fn build_builtin(
                             antares_sql::store::pg::maintenance::detect_temporal_backend(&pool)
                                 .await
                                 .map_err(|e| format!("ANTARES_STORE={mode}: {e}"))?;
-                        // Never silently fall back — timescale mode whose
-                        // database is not hypertable-shaped is a config error,
-                        // not a downgrade (extension missing at first boot, or
-                        // installed only after the migrations ran).
-                        if mode == StoreMode::Timescale && backend != TemporalBackend::Hypertable {
-                            return Err(format!(
-                                "timescale requested (ANTARES_STORE or ANTARES_TEMPORAL) but \
-                                 attr_instances is {backend:?} — the timescaledb extension was \
-                                 not CREATEd when the migrations first ran. Install it in a fresh \
-                                 database (CREATE EXTENSION timescaledb before first boot) or use \
-                                 postgres"
-                            )
-                            .into());
-                        }
+                        check_temporal_shape(mode, backend)?;
                         if mode == StoreMode::Postgres && backend == TemporalBackend::Hypertable {
                             tracing::info!(
                                 "attr_instances is a hypertable (migrations ran with \
@@ -861,10 +994,9 @@ async fn build_builtin(
                             // A gate that only understands two spellings
                             // fails OPEN on `TRUE`/`yes`/`on`: the operator
                             // believes RLS is enforced and the broker serves
-                            // with a BYPASSRLS role. Anything but an explicit
-                            // off value turns it on.
-                            let strict =
-                                std::env::var("ANTARES_REQUIRE_RLS").is_ok_and(|v| !is_off(&v));
+                            // with a BYPASSRLS role. Every on spelling turns
+                            // it on, and an unknown one stopped the boot.
+                            let strict = switch("ANTARES_REQUIRE_RLS", false)?;
                             if strict {
                                 return Err(
                                     "ANTARES_REQUIRE_RLS=1 but the database role bypasses \
@@ -994,7 +1126,12 @@ fn warn_if_not_mount_point(_dir: &std::path::Path) {}
 async fn run(
     port: u16,
     host_alias: String,
-    roles: String,
+    roles: wiring::Roles,
+    bus_mode: String,
+    temporal_record: antares_api::TemporalRecord,
+    retention: Option<i64>,
+    header_read_timeout: std::time::Duration,
+    max_connections: usize,
     store: std::sync::Arc<dyn antares_store::CurrentStateDriver>,
     temporal: std::sync::Arc<dyn antares_store::TemporalDriver>,
     store_name: String,
@@ -1009,32 +1146,6 @@ async fn run(
     drain_delay: std::time::Duration,
     drain_deadline: std::time::Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let roles = wiring::Roles::parse(&roles).map_err(|e| format!("ANTARES_ROLES: {e}"))?;
-    // Bus seam: local (default) or nats. An unknown value is fatal.
-    let bus_mode = std::env::var("ANTARES_BUS").unwrap_or_else(|_| "local".into());
-    match bus_mode.as_str() {
-        "local" => {
-            // bus=local means ONE process running every role — a role
-            // split without a shared bus would silently drop whole concerns.
-            if !roles.all() {
-                return Err(
-                    "ANTARES_BUS=local requires all roles in one process (ANTARES_ROLES=all); \
-                     role splits need ANTARES_BUS=nats"
-                        .into(),
-                );
-            }
-        }
-        "nats" => {
-            if !shared_state(&store_name) {
-                return Err(format!(
-                    "ANTARES_BUS=nats requires a shared store (ANTARES_STORE=postgres|timescale); \
-                     {store_name} state is per-process and cannot back multiple instances"
-                )
-                .into());
-            }
-        }
-        other => return Err(format!("unknown ANTARES_BUS={other} (local|nats)").into()),
-    }
     tracing::info!(port, store = %store_name, %bus_mode, ?roles, "starting antares");
 
     // Trailing-slash tolerance: Table 6.2-1 spells collection resources with a
@@ -1042,10 +1153,7 @@ async fn run(
     let mut state = AppState::with_drivers(host_alias, store, temporal, &store_name);
     state.temporal_name = temporal_name;
     state.delivery = antares_api::DeliveryPolicy::from_env().unwrap_or_default();
-    state.temporal_record = std::env::var("ANTARES_TEMPORAL_RECORD")
-        .as_deref()
-        .unwrap_or("all")
-        .parse()?;
+    state.temporal_record = temporal_record;
     state.profile = antares_api::Profile::from_env()?;
     // The surfaces mounted beside the NGSI-LD API root, from configuration
     // rather than from a hard-wired list: the selection replaces what the
@@ -1115,10 +1223,24 @@ async fn run(
         // consumers per role, topology asserted before traffic.
         let url = std::env::var("ANTARES_NATS_URL")
             .map_err(|_| "ANTARES_BUS=nats requires ANTARES_NATS_URL")?;
-        let bus = wiring::wire_nats(&mut state, &url, roles).await?;
+        // the subscription KV mirror seals under the key the store seals with
+        let bus = wiring::wire_nats(&mut state, &url, roles, secret_key()?).await?;
         drop(bus);
     } else {
         antares_api::wire(&mut state).await; // in-process matcher + notifier + interval firing
+
+        // One process runs every fill: a Snapshot still preparing now lost
+        // its fill with the previous life of this process. Walked beside
+        // serving: a store of many Tenants must not delay readiness.
+        let sweeper = state.clone();
+        tokio::spawn(async move {
+            let failed = antares_api::fail_unfinished_snapshots(&sweeper).await;
+            if failed > 0 {
+                tracing::warn!(
+                    "{failed} snapshot(s) left preparing by the previous run marked failure"
+                );
+            }
+        });
     }
     telemetry::spawn_sampler(state.clone());
 
@@ -1173,17 +1295,20 @@ async fn run(
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(sweep_secs));
         loop {
             tick.tick().await;
-            let n = sweeper.sweep_expired().await;
-            if n > 0 {
-                tracing::debug!("4.22 sweep reaped {n} expired entities");
-            }
-            // Registrations, Snapshots and EntityMaps carry their own
-            // expiry, and every read already refuses one that has passed;
-            // this is what frees the row behind it.
-            let n = antares_api::sweep_expired_docs(&doc_sweeper).await;
-            if n > 0 {
-                tracing::debug!("expiry sweep reaped {n} expired documents");
-            }
+            wiring::contained("sweep", async {
+                let n = sweeper.sweep_expired().await;
+                if n > 0 {
+                    tracing::debug!("4.22 sweep reaped {n} expired entities");
+                }
+                // Registrations, Snapshots and EntityMaps carry their own
+                // expiry, and every read already refuses one that has passed;
+                // this is what frees the row behind it.
+                let n = antares_api::sweep_expired_docs(&doc_sweeper).await;
+                if n > 0 {
+                    tracing::debug!("expiry sweep reaped {n} expired documents");
+                }
+            })
+            .await;
         }
     });
     // Temporal maintenance — plain-mode partition pre-creation and the
@@ -1191,37 +1316,32 @@ async fn run(
     // One job per pg half (current state and/or history), PINNED to the
     // backend detected at startup; memory and file halves get none.
     if !maintenance.is_empty() {
-        let retention: Option<i64> = std::env::var("ANTARES_TEMPORAL_RETENTION_DAYS")
-            .ok()
-            .map(|v| {
-                v.parse::<i64>()
-                    .map_err(|_| "ANTARES_TEMPORAL_RETENTION_DAYS must be an integer")
-                    // A zero/negative horizon inverts `now() - make_interval(days)`
-                    // and would reap all current + future history — a data-loss
-                    // footgun. Retention is opt-in; a bad value must not silently
-                    // delete. Cap at i32 too (bound as $1::int downstream).
-                    .and_then(|d| {
-                        (d > 0 && d <= i64::from(i32::MAX)).then_some(d).ok_or(
-                            "ANTARES_TEMPORAL_RETENTION_DAYS must be between 1 and 2147483647",
-                        )
-                    })
-            })
-            .transpose()?;
         for (pool, backend) in maintenance {
             tokio::spawn(async move {
                 // Same ANTARES_SWEEP_SECS cadence as the Mem arm — the job's 4.22
                 // reap is the sweep here; the partition/retention steps riding on
                 // the same tick are idempotent and SKIP LOCKED single-winner.
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(sweep_secs));
+                // A pass claims only half a period after the last one began,
+                // whichever pod ran it: the cluster runs about one pass per
+                // period, not one per pod.
+                let period = std::time::Duration::from_secs(sweep_secs);
+                let mut tick = tokio::time::interval(period);
                 loop {
                     tick.tick().await; // first tick is immediate: partitions at boot
-                    match antares_sql::store::pg::maintenance::temporal_maintenance(
-                        &pool, backend, retention,
+                    match wiring::contained(
+                        "maintenance",
+                        antares_sql::store::pg::maintenance::temporal_maintenance(
+                            &pool,
+                            backend,
+                            retention,
+                            period / 2,
+                        ),
                     )
                     .await
                     {
-                        Ok(msg) => tracing::debug!("temporal maintenance: {msg}"),
-                        Err(e) => tracing::warn!("temporal maintenance failed: {e}"),
+                        Some(Ok(msg)) => tracing::debug!("temporal maintenance: {msg}"),
+                        Some(Err(e)) => tracing::warn!("temporal maintenance failed: {e}"),
+                        None => {}
                     }
                 }
             });
@@ -1255,35 +1375,21 @@ async fn run(
     .layer(antares_api::compression());
     let app: App = tower::util::MapRequest::new(routed, antares_api::trim_trailing_slash);
 
-    // A connection that never finishes its request headers must not hold a
-    // slot forever; hyper closes it after this timeout.
-    let header_read_timeout = std::env::var("ANTARES_HEADER_READ_TIMEOUT_MS")
-        .ok()
-        .map(|v| {
-            v.parse::<u64>().map_err(|_| {
-                format!("ANTARES_HEADER_READ_TIMEOUT_MS must be an integer (got {v:?})")
-            })
-        })
-        .transpose()?
-        .map(std::time::Duration::from_millis)
-        .unwrap_or(std::time::Duration::from_secs(10));
     // Ceiling on concurrently served connections: accepted streams beyond
     // it are dropped at once — refusing cheaply beats queueing work the box
     // cannot serve (each served connection is a spawned task).
-    let max_connections = max_connections()?;
     let conn_permits = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     tracing::info!("listening on http://0.0.0.0:{port}");
-    if let Some((p, app)) = metrics_app {
-        let metrics_listener = tokio::net::TcpListener::bind(("0.0.0.0", p)).await?;
-        tracing::info!("serving /q/metrics only on http://0.0.0.0:{p}");
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(metrics_listener, app).await {
-                tracing::error!(error = %e, "metrics listener stopped");
-            }
-        });
-    }
+    let metrics_listener = match metrics_app {
+        Some((p, app)) => {
+            let l = tokio::net::TcpListener::bind(("0.0.0.0", p)).await?;
+            tracing::info!("serving /q/metrics only on http://0.0.0.0:{p}");
+            Some((l, app))
+        }
+        None => None,
+    };
     // Count open connections so the drain can wait for them. Incremented
     // before the task is spawned — incrementing inside the task would race the
     // drain's first check and let a just-accepted connection be missed.
@@ -1298,6 +1404,28 @@ async fn run(
     // (the LB holds one per backend — counting them as in-flight made every
     // api roll burn the full deadline) while an active request still finishes.
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+    // The metrics listener is served like the API one: the header-read
+    // timeout, a connection ceiling of its own (a scrape flood takes no
+    // API slot) and the drain signal. Its connections are not waited for.
+    if let Some((listener, app)) = metrics_listener {
+        let app: App = tower::util::MapRequest::new(app, antares_api::trim_trailing_slash);
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_METRICS_CONNECTIONS));
+        let not_drained = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drain_rx = drain_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let stream = accept(&listener).await;
+                serve(
+                    stream,
+                    app.clone(),
+                    not_drained.clone(),
+                    drain_rx.clone(),
+                    permits.clone(),
+                    header_read_timeout,
+                );
+            }
+        });
+    }
     // The signal future is created ONCE and polled by reference. Written
     // inline in the select, it would be dropped and re-created on every
     // accepted connection — and a SIGTERM landing in that drop-to-recreate
@@ -1305,9 +1433,14 @@ async fn run(
     // before their creation). Under health-check polling that window is hit
     // constantly, which is exactly how the drain test caught it.
     let mut sigterm = std::pin::pin!(shutdown::signal());
-    // A pod whose drain is switched off publishes nothing, so waiting for the
-    // outbox to empty there would only burn the deadline.
-    let flush_outbox = wiring::outbox_drain_enabled()?;
+    // A pod that runs no drain (switched off, not an api pod, or not on the
+    // nats bus) publishes nothing, so waiting for the outbox to empty there
+    // would only burn the deadline.
+    let flush_outbox = wiring::flushes_outbox_on_shutdown(
+        roles,
+        bus_mode == "nats",
+        wiring::outbox_drain_enabled()?,
+    );
     // Manual serve loop: the ETSI suite reads response headers case-sensitively
     // ("Location"), so HTTP/1 responses are written with title-case headers.
     loop {
@@ -1354,6 +1487,86 @@ async fn run(
             header_read_timeout,
         );
     }
+}
+
+/// The bus seam: local (default) or nats, checked against the roles, the
+/// store and the history backend. An unknown value is fatal.
+fn check_bus(
+    bus_mode: &str,
+    roles: wiring::Roles,
+    store_name: &str,
+    history: &TemporalChoice,
+) -> Result<(), String> {
+    match bus_mode {
+        "local" => {
+            // bus=local means ONE process running every role — a role
+            // split without a shared bus would silently drop whole concerns.
+            if !roles.all() {
+                return Err(
+                    "ANTARES_BUS=local requires all roles in one process (ANTARES_ROLES=all); \
+                     role splits need ANTARES_BUS=nats"
+                        .into(),
+                );
+            }
+        }
+        "nats" => {
+            if !shared_state(store_name) {
+                return Err(format!(
+                    "ANTARES_BUS=nats requires a shared store (ANTARES_STORE=postgres|timescale); \
+                     {store_name} state is per-process and cannot back multiple instances"
+                ));
+            }
+            // history in a per-process backend would hold, on each api pod,
+            // only the writes that pod served
+            if let TemporalChoice::Second(name) = history {
+                if !shared_state(name) {
+                    return Err(format!(
+                        "ANTARES_BUS=nats requires shared history (ANTARES_TEMPORAL=postgres|\
+                         timescale|none); {name} history is per-process and differs between \
+                         instances"
+                    ));
+                }
+            }
+        }
+        other => return Err(format!("unknown ANTARES_BUS={other} (local|nats)")),
+    }
+    Ok(())
+}
+
+/// ANTARES_TEMPORAL_RETENTION_DAYS: unset is no horizon; a value is 1 to
+/// i32::MAX days. A zero/negative horizon inverts `now() -
+/// make_interval(days)` and would reap all current + future history — a
+/// data-loss footgun. Retention is opt-in; a bad value must not silently
+/// delete. Capped at i32 (bound as $1::int downstream).
+fn parse_retention_days(raw: Option<&str>) -> Result<Option<i64>, String> {
+    raw.map(|v| {
+        v.parse::<i64>()
+            .map_err(|_| "ANTARES_TEMPORAL_RETENTION_DAYS must be an integer".to_owned())
+            .and_then(|d| {
+                (d > 0 && d <= i64::from(i32::MAX))
+                    .then_some(d)
+                    .ok_or_else(|| {
+                        "ANTARES_TEMPORAL_RETENTION_DAYS must be between 1 and 2147483647"
+                            .to_owned()
+                    })
+            })
+    })
+    .transpose()
+}
+
+/// ANTARES_HEADER_READ_TIMEOUT_MS: a connection that never finishes its
+/// request headers must not hold a slot forever; hyper closes it after this
+/// timeout (default 10 s).
+fn parse_header_read_timeout(raw: Option<&str>) -> Result<std::time::Duration, String> {
+    Ok(raw
+        .map(|v| {
+            v.parse::<u64>().map_err(|_| {
+                format!("ANTARES_HEADER_READ_TIMEOUT_MS must be an integer (got {v:?})")
+            })
+        })
+        .transpose()?
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(std::time::Duration::from_secs(10)))
 }
 
 /// ANTARES_MAX_CONNECTIONS: the ceiling on concurrently served connections
@@ -1417,6 +1630,10 @@ fn accept_backoff(e: &std::io::Error) -> bool {
             | std::io::ErrorKind::Interrupted
     )
 }
+
+/// Ceiling on concurrently served connections of the metrics listener: a
+/// scraper or two, with room to spare.
+const MAX_METRICS_CONNECTIONS: usize = 64;
 
 /// The served app: the router under trailing-slash normalization, which
 /// trims every path.
@@ -1642,24 +1859,37 @@ mod accept_loop_tests {
 
 #[cfg(test)]
 mod switch_tests {
-    use super::is_off;
+    use super::{switch, SWITCHES};
 
-    /// The knobs whose default is OFF (ANTARES_REQUIRE_RLS, ANTARES_TELEMETRY)
-    /// must fail SAFE on a spelling they do not know: recognizing only
-    /// `1|true` turned the RLS gate off on `TRUE`/`yes`/`on` while the
-    /// operator believed it was enforced.
+    /// Every switch reads the one grammar: the security gates whose default
+    /// is OFF (ANTARES_REQUIRE_RLS, ANTARES_ALLOW_SHARED_LOCAL) turn on with
+    /// every on spelling (`1|true` alone turned the RLS gate off on
+    /// `TRUE`/`yes`/`on`), and a spelling none of them knows stops the
+    /// process instead of picking a side.
     #[test]
-    fn only_an_explicit_off_value_reads_as_off() {
-        for off in [
-            "0", "false", "FALSE", "False", "off", "OFF", "no", "", " ", " 0\t",
-        ] {
-            assert!(is_off(off), "{off:?} must read as off");
+    fn every_switch_reads_one_grammar() {
+        let read = |key: &str, raw: &str, default: bool| {
+            antares_model::parse_switch(key, Some(raw), default)
+        };
+        for (key, default) in SWITCHES {
+            assert!(
+                super::known_keys().any(|k| k == *key),
+                "{key} is not a known key"
+            );
+            assert_eq!(read(key, "", *default), Ok(*default), "{key} empty");
+            for on in ["1", "TRUE", "on", "Yes", " 1 "] {
+                assert_eq!(read(key, on, *default), Ok(true), "{key}={on:?}");
+            }
+            for off in ["0", "false", "OFF", "no", " 0\t"] {
+                assert_eq!(read(key, off, *default), Ok(false), "{key}={off:?}");
+            }
+            for bad in ["of", "enabled", "2"] {
+                let e = read(key, bad, *default).expect_err(bad);
+                assert!(e.contains(key), "{e}");
+            }
         }
-        for on in [
-            "1", "true", "TRUE", "True", "on", "On", "yes", "YES", " 1 ", "enabled",
-        ] {
-            assert!(!is_off(on), "{on:?} must NOT read as off");
-        }
+        // the env-reading form answers the same: a key no test sets
+        assert_eq!(switch("ANTARES_TEST_UNSET_SWITCH", true), Ok(true));
     }
 }
 
@@ -1678,6 +1908,45 @@ mod sweep_secs_tests {
             let err =
                 parse_sweep_secs(Some(bad)).expect_err(&format!("SWEEP_SECS={bad:?} is fatal"));
             assert!(err.contains("ANTARES_SWEEP_SECS"), "{err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mem_max_instances_tests {
+    use super::{mem_history_warning, parse_mem_max_instances};
+
+    /// The memory/file history cap: 10 000 by default, `0` switches it off,
+    /// and a value that is no count is fatal rather than silently the default.
+    #[test]
+    fn mem_max_instances_defaults_and_rejects() {
+        assert_eq!(parse_mem_max_instances(None).expect("default"), 10_000);
+        assert_eq!(parse_mem_max_instances(Some("0")).expect("off"), 0);
+        assert_eq!(parse_mem_max_instances(Some("500")).expect("explicit"), 500);
+        for bad in ["-1", "", "10k", "1.5", "99999999999999999999999"] {
+            let err = parse_mem_max_instances(Some(bad))
+                .expect_err(&format!("ANTARES_MEM_MAX_INSTANCES={bad:?} is fatal"));
+            assert!(err.contains("ANTARES_MEM_MAX_INSTANCES"), "{err}");
+        }
+    }
+
+    /// One boot warning for a memory/file history, naming the cap that
+    /// bounds it; none for Postgres history or with history off.
+    #[test]
+    fn a_memory_or_file_history_warns_at_boot() {
+        for mem in ["memory", "file"] {
+            let w = mem_history_warning(Some(mem), 10_000).expect("warned");
+            assert!(
+                w.contains("10000") && w.contains("ANTARES_MEM_MAX_INSTANCES"),
+                "{w}"
+            );
+            assert!(w.contains("ANTARES_TEMPORAL_RETENTION_DAYS"), "{w}");
+            assert!(mem_history_warning(Some(mem), 0)
+                .expect("warned")
+                .contains("uncapped"));
+        }
+        for other in [Some("postgres"), Some("timescale"), None] {
+            assert!(mem_history_warning(other, 10_000).is_none(), "{other:?}");
         }
     }
 }
@@ -1704,6 +1973,91 @@ mod metrics_port_tests {
 #[cfg(test)]
 mod driver_registry_tests {
     use super::{built_with, shared_state, store_shelf, temporal_choice, TemporalChoice};
+
+    /// The values `run` used to parse after the store connected are refused
+    /// by functions `main` calls before the runtime starts.
+    #[test]
+    fn run_values_are_refused_before_any_store_connects() {
+        use super::{check_bus, parse_header_read_timeout, parse_retention_days};
+        let all = crate::wiring::Roles::parse("all").expect("all");
+        let api = crate::wiring::Roles::parse("api").expect("api");
+        let same = TemporalChoice::SameAsStore;
+        assert!(check_bus("local", all, "memory", &same).is_ok());
+        assert!(check_bus("nats", api, "postgres", &same).is_ok());
+        assert!(check_bus("kafka", all, "memory", &same).is_err());
+        assert!(check_bus("local", api, "memory", &same).is_err());
+        assert!(check_bus("nats", api, "file", &same).is_err());
+        assert_eq!(parse_retention_days(None), Ok(None));
+        assert_eq!(parse_retention_days(Some("30")), Ok(Some(30)));
+        for bad in ["0", "-1", "x", "2147483648"] {
+            assert!(parse_retention_days(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse_header_read_timeout(None),
+            Ok(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            parse_header_read_timeout(Some("250")),
+            Ok(std::time::Duration::from_millis(250))
+        );
+        assert!(parse_header_read_timeout(Some("10s")).is_err());
+    }
+
+    /// postgres with timescale history (or the reverse) is one database,
+    /// both modes read ANTARES_DATABASE_URL: one pool and one maintenance
+    /// job serve it, not a second instance with its own.
+    #[tokio::test]
+    async fn two_postgres_modes_on_one_url_share_one_instance() {
+        let Ok(url) = std::env::var("ANTARES_TEST_DATABASE_URL") else {
+            eprintln!("SKIP: ANTARES_TEST_DATABASE_URL not set");
+            return;
+        };
+        let pool = antares_sql::store::pg::connect(&url, 1)
+            .await
+            .expect("connect");
+        if antares_sql::store::pg::maintenance::detect_temporal_backend(&pool).await
+            != Ok(antares_sql::store::pg::maintenance::TemporalBackend::Hypertable)
+        {
+            eprintln!("SKIP: timescaledb extension not created in the test database");
+            return;
+        }
+        std::env::set_var("ANTARES_DATABASE_URL", &url);
+        let drivers = super::build_drivers("postgres", TemporalChoice::Second("timescale".into()))
+            .await
+            .expect("postgres with timescale history");
+        std::env::remove_var("ANTARES_DATABASE_URL");
+        assert_eq!(
+            drivers.maintenance.len(),
+            1,
+            "a second pool on the one database"
+        );
+        assert_eq!(drivers.temporal_name.as_deref(), Some("timescale"));
+    }
+
+    /// Under bus=nats every api pod records history: a per-process history
+    /// backend would hold on each pod only the writes it served, and a
+    /// temporal read would answer differently per pod.
+    #[test]
+    fn nats_needs_shared_history_or_none() {
+        use super::check_bus;
+        let api = crate::wiring::Roles::parse("api").expect("api");
+        for local in ["memory", "file"] {
+            let second = TemporalChoice::Second(local.into());
+            let e = check_bus("nats", api, "postgres", &second).expect_err(local);
+            assert!(e.contains("ANTARES_TEMPORAL"), "{e}");
+        }
+        for ok in [
+            TemporalChoice::None,
+            TemporalChoice::SameAsStore,
+            TemporalChoice::Second("timescale".into()),
+        ] {
+            assert!(check_bus("nats", api, "postgres", &ok).is_ok(), "{ok:?}");
+        }
+        // negative: bus=local keeps its single-process mixes
+        let all = crate::wiring::Roles::parse("all").expect("all");
+        let file = TemporalChoice::Second("file".into());
+        assert!(check_bus("local", all, "memory", &file).is_ok());
+    }
     use antares_sql::StoreMode;
 
     /// The shelf in the message is rendered from the backend list, so a
@@ -1794,7 +2148,7 @@ mod driver_registry_tests {
             temporal_choice(name, None).expect("ok"),
             TemporalChoice::SameAsStore
         );
-        let drivers = super::build_drivers(name)
+        let drivers = super::build_drivers(name, TemporalChoice::SameAsStore)
             .await
             .expect("the plugin driver builds");
         assert_eq!(drivers.temporal_name.as_deref(), Some(name));

@@ -1,0 +1,8 @@
+# Official ETSI NGSI-LD suite: the TPs that fail on Antares, cell `postgres`.
+# Every other TP that ran passed at this commit. Gate: dev/etsi-baseline.py;
+# docs/src/conformance.md, "Two suites". Line: <TP id>  <reason>  [note]
+# reason: our-bug | suite-bug | newer-spec | env
+url: https://forge.etsi.org/rep/data/ngsi-ld-test-suite.git
+commit: dd9ef7e0eb61a0d5ee30b8f6c2a2ed4d32a50e6e
+date: 2026-12-30T08:43:31Z
+

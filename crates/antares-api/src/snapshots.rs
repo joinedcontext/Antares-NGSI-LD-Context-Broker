@@ -25,6 +25,7 @@ use crate::negotiate::{
     tenant_from, ApiError, ApiResult, BodyKind, CleanParams,
 };
 use crate::state::{now_iso, AppState};
+use antares_model::datetime::DateTimeExt;
 use antares_model::{NgsiError, TenantId, API_ROOT};
 use antares_store::CurrentStateDriverExt;
 use antares_store::Kind;
@@ -68,19 +69,19 @@ fn expires_at(meta: &Map<String, Value>) -> Result<String, NgsiError> {
             .clamp(1, MAX_LIFETIME_SECS),
         None => DEFAULT_LIFETIME_SECS,
     };
-    // `secs` is clamped to MAX_LIFETIME_SECS above, far inside chrono's range.
-    let now = chrono::Utc::now();
+    // `secs` is clamped to MAX_LIFETIME_SECS above, far inside the range of a DateTime.
+    let now = time::OffsetDateTime::now_utc();
     Ok(now
-        .checked_add_signed(chrono::Duration::seconds(secs))
+        .checked_add(time::Duration::seconds(secs))
         .unwrap_or(now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .to_utc_millis())
 }
 
 fn expired(meta: &Value) -> bool {
     meta.get("expiresAt")
         .and_then(Value::as_str)
-        .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
-        .is_some_and(|e| e < chrono::Utc::now())
+        .and_then(antares_model::datetime::parse)
+        .is_some_and(|e| e < time::OffsetDateTime::now_utc())
 }
 
 /// The internal tenant holding the synth-tenant -> (owner, snapshot id)
@@ -103,13 +104,19 @@ fn is_snapshot(meta: &Value) -> bool {
 /// the sweep tick, not by the request that found the expiry. Snapshot docs
 /// live in the store (Kind::Snapshot) so restarts keep them on persistent
 /// store modes.
-pub(crate) async fn snap_get(st: &AppState, tenant: &TenantId, id: &str) -> Option<Value> {
-    st.store
+/// A store that cannot answer is an error, never "no such snapshot": read as
+/// absent, one failed read mid-fill purged the copy as if the snapshot had
+/// been deleted, and a read answered 404 for a snapshot that exists.
+pub(crate) async fn snap_get(
+    st: &AppState,
+    tenant: &TenantId,
+    id: &str,
+) -> Result<Option<Value>, NgsiError> {
+    Ok(st
+        .store
         .get(tenant, Kind::Snapshot, id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|meta| is_snapshot(meta) && !expired(meta))
+        .await?
+        .filter(|meta| is_snapshot(meta) && !expired(meta)))
 }
 
 /// 5.16.1.4: "If the NGSI-LD endpoint already knows about this Snapshot …
@@ -200,6 +207,38 @@ async fn snap_put(
         .and_then(Result::ok)
 }
 
+/// 5.16.4.4 / 5.5.8: merge an Update Snapshot fragment onto the stored
+/// document: the updatable members, the expiry a new lifetime moves, the
+/// default priority again for a removed one.
+fn merge_update(o: &mut Map<String, Value>, mut frag: Map<String, Value>) -> Result<(), NgsiError> {
+    keep_receiver_info(&mut frag, o)?;
+    for k in [
+        "snapshotLifetime",
+        "snapshotPriority",
+        "endpoint",
+        "receiverInfo",
+    ] {
+        match frag.get(k) {
+            None => {}
+            Some(Value::Null) => {
+                o.remove(k);
+            }
+            Some(v) => {
+                o.insert(k.into(), v.clone());
+            }
+        }
+    }
+    if frag.contains_key("snapshotLifetime") {
+        // "it is possible to indirectly update expiresAt" (5.2.41)
+        o.insert("expiresAt".into(), Value::String(expires_at(o)?));
+    }
+    // a removed priority is the default one again (Table 5.2.41-1)
+    o.entry("snapshotPriority".to_owned())
+        .or_insert(Value::Number(5.into()));
+    o.insert("modifiedAt".into(), Value::String(now_iso()));
+    Ok(())
+}
+
 /// Remove a snapshot everywhere: doc, synth-tenant index, data purge.
 pub(crate) async fn snap_remove(st: &AppState, tenant: &TenantId, id: &str, meta: &Value) {
     let _ = st.store.delete(tenant, Kind::Snapshot, id).await;
@@ -224,6 +263,12 @@ pub(crate) async fn sweep_expired_snapshots(st: &AppState, tenant: &TenantId) ->
     .await
     .is_err()
     {
+        // nothing is freed this round, and that is not silent: the tenant
+        // only, no error text (a value that would not open is a credential)
+        tracing::error!(
+            tenant = tenant.as_str(),
+            "the expired-snapshot sweep could not list this tenant's snapshots"
+        );
         return 0;
     }
     let n = dead.len();
@@ -277,10 +322,79 @@ fn purge_data_bg(st: &AppState, meta: &Value) {
 }
 
 /// The snapshot document as presented to clients (internal members hidden).
+/// `receiverInfo` and userinfo in `endpoint` are the credentials the 5.16.6
+/// notification is sent with, so a read answers them masked, exactly as a
+/// Subscription's (`subscriptions::mask_receiver_info`).
 fn present(meta: &Value) -> Value {
     let mut out = meta.clone();
     crate::policy::strip_internal(&mut out);
+    if let Some(o) = out.as_object_mut() {
+        let mut n = as_notification(o);
+        crate::subscriptions::mask_receiver_info(&mut n);
+        from_notification(o, n);
+    }
     out
+}
+
+/// A Snapshot's `endpoint` and `receiverInfo` (Table 5.2.41-1) in the
+/// `notification.endpoint` shape a Subscription keeps them in (5.2.15), so
+/// both go through the one masking rule.
+fn as_notification(o: &Map<String, Value>) -> Map<String, Value> {
+    let mut ep = Map::new();
+    if let Some(u) = o.get("endpoint") {
+        ep.insert("uri".into(), u.clone());
+    }
+    if let Some(r) = o.get("receiverInfo") {
+        ep.insert("receiverInfo".into(), r.clone());
+    }
+    Map::from_iter([("endpoint".to_owned(), Value::Object(ep))])
+}
+
+/// [`as_notification`] back: the members it carried, as they now stand.
+fn from_notification(o: &mut Map<String, Value>, n: Map<String, Value>) {
+    let Some(Value::Object(ep)) = n.get("endpoint") else {
+        return;
+    };
+    for (from, to) in [("uri", "endpoint"), ("receiverInfo", "receiverInfo")] {
+        if let (Some(v), true) = (ep.get(from), o.contains_key(to)) {
+            o.insert(to.into(), v.clone());
+        }
+    }
+}
+
+/// 5.16.4 update of the notification members. A client that read the
+/// Snapshot and writes it back sends the masked values it was answered:
+/// those keep the stored credential, and only beside the stored endpoint
+/// (`subscriptions::keep_masked_receiver_info`). The credential stays with
+/// its endpoint the other way too: an update that moves the endpoint and
+/// sends no `receiverInfo` drops the stored one, or the next notification
+/// would carry it to whatever host the update named.
+fn keep_receiver_info(
+    frag: &mut Map<String, Value>,
+    stored: &Map<String, Value>,
+) -> Result<(), NgsiError> {
+    if !frag.contains_key("endpoint") && !frag.contains_key("receiverInfo") {
+        return Ok(());
+    }
+    let mut f = Map::from_iter([(
+        "notification".to_owned(),
+        Value::Object(as_notification(frag)),
+    )]);
+    let held = Map::from_iter([(
+        "notification".to_owned(),
+        Value::Object(as_notification(stored)),
+    )]);
+    crate::subscriptions::keep_masked_receiver_info(&mut f, &held)?;
+    if let Some(Value::Object(n)) = f.remove("notification") {
+        from_notification(frag, n);
+    }
+    let moved = frag
+        .get("endpoint")
+        .is_some_and(|e| Some(e) != stored.get("endpoint"));
+    if moved && !frag.contains_key("receiverInfo") && stored.contains_key("receiverInfo") {
+        frag.insert("receiverInfo".into(), Value::Null);
+    }
+    Ok(())
 }
 
 enum Mode {
@@ -340,8 +454,23 @@ fn validate(body: &Value, mode: Mode) -> Result<Map<String, Value>, NgsiError> {
             if matches!(mode, Mode::Update) && o.contains_key("id") {
                 return Err(bad("the snapshot id cannot be modified (5.2.41)".into()));
             }
+            // 5.16.4.4 modifies the Snapshot "as mandated by clause 5.5.8":
+            // a member whose value is an NGSI-LD Null, in either form, is
+            // removed. It reaches the merge as JSON null, which the type
+            // checks below pass by.
+            if matches!(mode, Mode::Update) {
+                for k in UPDATE_MEMBERS {
+                    if o.get(*k)
+                        .is_some_and(|v| v.is_null() || v.as_str() == Some("urn:ngsi-ld:null"))
+                    {
+                        o.insert((*k).to_owned(), Value::Null);
+                    }
+                }
+            }
         }
     }
+    // an update's removal (above); anywhere else a null is a wrong type
+    let removed = |v: &Value| matches!(mode, Mode::Update) && v.is_null();
     for (key, temporal) in [
         ("snapshotQueries", false),
         ("snapshotTemporalQueries", true),
@@ -367,7 +496,7 @@ fn validate(body: &Value, mode: Mode) -> Result<Map<String, Value>, NgsiError> {
             }
         }
     }
-    if let Some(p) = o.get("snapshotPriority") {
+    if let Some(p) = o.get("snapshotPriority").filter(|v| !removed(v)) {
         let ok = p.as_i64().is_some_and(|n| (1..=10).contains(&n));
         if !ok {
             return Err(bad(
@@ -375,7 +504,7 @@ fn validate(body: &Value, mode: Mode) -> Result<Map<String, Value>, NgsiError> {
             ));
         }
     }
-    if let Some(l) = o.get("snapshotLifetime") {
+    if let Some(l) = o.get("snapshotLifetime").filter(|v| !removed(v)) {
         let ok = l
             .as_str()
             .and_then(crate::entity_map::iso8601_secs)
@@ -388,19 +517,29 @@ fn validate(body: &Value, mode: Mode) -> Result<Map<String, Value>, NgsiError> {
     }
     // Table 5.2.41-1: endpoint is a "Dereferenceable URI", so a string that is
     // no URI at all names nothing the 5.16.6 notification could be sent to.
-    if let Some(e) = o.get("endpoint") {
+    if let Some(e) = o.get("endpoint").filter(|v| !removed(v)) {
         let uri = e
             .as_str()
             .ok_or_else(|| bad("endpoint must be a URI string (5.2.41)".into()))?;
-        antares_model::EntityId::new(uri)
-            .map_err(|_| bad(format!("endpoint is not a valid URI: {uri:?} (5.2.41)")))?;
+        antares_model::EntityId::new(uri).map_err(|_| {
+            bad(format!(
+                "endpoint is not a valid URI: {:?} (5.2.41)",
+                antares_notifier::redact_userinfo(uri)
+            ))
+        })?;
+        // 5.16.6 sends the SnapshotNotification by HTTP POST: an endpoint
+        // that binding cannot send to (one written `http:user:pass@host`,
+        // without the `//`, included) names nothing the notification could
+        // reach, and its userinfo would escape the masking and the sealing,
+        // which read the credential after a `//`
+        antares_notifier::http::check_http_endpoint(uri)?;
     }
     // Table 5.2.41-1: receiverInfo is a KeyValuePair[] (5.2.22 — both members
     // Strings), and 5.16.6 renders each pair as one header on the
     // SnapshotNotification POST. 6.3.8 binds those to RFC 7230 for the same
     // reason it binds a Subscription's: a pair that cannot be a header leaves
     // a Snapshot whose notification can only ever fail, silently.
-    if let Some(ri) = o.get("receiverInfo") {
+    if let Some(ri) = o.get("receiverInfo").filter(|v| !removed(v)) {
         let pairs = ri
             .as_array()
             .ok_or_else(|| bad("receiverInfo must be a KeyValuePair array (5.2.41)".into()))?;
@@ -519,18 +658,20 @@ pub(crate) async fn asking_tenant(st: &AppState, tenant: &TenantId) -> TenantId 
 /// snapshot is never the victim. Evicted snapshots with an endpoint are
 /// notified with expiresAt set before notifiedAt — the 5.3.4 deletion
 /// encoding.
-async fn evict_over_cap(st: &AppState, tenant: &TenantId, keep: &str) {
+///
+/// A registry that cannot be listed is an error, not an empty one: read as
+/// empty, the cap was never enforced while the listing failed.
+async fn evict_over_cap(st: &AppState, tenant: &TenantId, keep: &str) -> Result<(), NgsiError> {
     let victims: Vec<Value> = {
         let mut metas: Vec<Value> = st
             .store
             .list(tenant, Kind::Snapshot)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
             .filter(is_snapshot)
             .collect();
         if metas.len() <= st.snapshot_cap {
-            return;
+            return Ok(());
         }
         let over = metas.len().saturating_sub(st.snapshot_cap);
         metas.sort_by_key(|v| {
@@ -563,6 +704,15 @@ async fn evict_over_cap(st: &AppState, tenant: &TenantId, keep: &str) {
             send_notification(&st2, &meta).await;
         });
     }
+    Ok(())
+}
+
+/// Tables 13.2.3.1-1 and 13.4.3.1-1 of TS 104 176: 202 Accepted, with the
+/// Location of the Snapshot that is being filled.
+fn accepted(id: &str, tenant: &TenantId) -> Response {
+    let mut resp = created(format!("/ngsi-ld/v1/snapshots/{id}"), tenant);
+    *resp.status_mut() = StatusCode::ACCEPTED;
+    resp
 }
 
 // ---------- 5.16.1 Create Snapshot (POST /snapshots, 6.36.3.1) ----------
@@ -579,18 +729,24 @@ pub async fn create_snapshot(
         gate!(st, &tenant, &headers, "5.16.1").await?;
         // 6.3.5: the @context rules apply to the snapshot body like to any
         // other POST payload (media type, Link header, body @context)
-        let v = parse_body(&st, &headers, &body, BodyKind::Standard)
-            .await?
-            .value;
-        let o = validate(&v, Mode::Create)?;
+        let parsed = parse_body(&st, &headers, &body, BodyKind::Standard).await?;
+        let mut o = validate(&parsed.value, Mode::Create)?;
+        // The queries are written in the terms of this request's @context
+        // (6.3.5) and run after it has been answered, so the context is
+        // recorded with them, as a Subscription records its own.
+        o.insert("__context".into(), parsed.ctx.source.clone());
         let (id, meta) = new_meta(o, &tenant, &headers)?;
         snap_insert(&st, &tenant, &id, &meta).await?;
-        evict_over_cap(&st, &tenant, &id).await;
+        // the cap cannot be checked: the new snapshot does not stay
+        if let Err(e) = evict_over_cap(&st, &tenant, &id).await {
+            snap_remove(&st, &tenant, &id, &meta).await;
+            return Err(e.into());
+        }
         let (st2, t2, id2) = (st.clone(), tenant.clone(), id.clone());
         crate::spawn(async move {
             fill_snapshot(&st2, &t2, &id2).await;
         });
-        Ok::<_, ApiError>(created(format!("/ngsi-ld/v1/snapshots/{id}"), &tenant))
+        Ok::<_, ApiError>(accepted(&id, &tenant))
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -598,13 +754,19 @@ pub async fn create_snapshot(
 /// 5.16.1.4 background fill: execute every (temporal) query, store the
 /// results under the synthetic tenant, derive the status, notify.
 async fn fill_snapshot(st: &AppState, tenant: &TenantId, id: &str) {
-    let Some(meta) = snap_get(st, tenant, id).await else {
-        return;
+    let meta = match snap_get(st, tenant, id).await {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("snapshot {id} unreadable at fill start: {e}");
+            finish(st, tenant, id, "failure", None).await;
+            return;
+        }
     };
     let Some(synth) = synth_tenant(&meta) else {
         return;
     };
-    let ctx = st.loader.core();
+    let ctx = snapshot_context(st, tenant, &meta).await;
     let (mut n_fail, mut n_res, mut n_empty, mut copied) = (0usize, 0usize, 0usize, 0usize);
     let mut detail = |r: Result<usize, NgsiError>| -> Value {
         match r {
@@ -650,7 +812,8 @@ async fn fill_snapshot(st: &AppState, tenant: &TenantId, id: &str) {
         if fill_cancelled(st, tenant, id, &synth).await {
             return;
         }
-        let r = run_temporal_query(st, tenant, &synth, id, q, cap.saturating_sub(copied)).await;
+        let r =
+            run_temporal_query(st, tenant, &synth, id, q, &ctx, cap.saturating_sub(copied)).await;
         if let Ok(n) = &r {
             copied = copied.saturating_add(*n);
         }
@@ -669,6 +832,24 @@ async fn fill_snapshot(st: &AppState, tenant: &TenantId, id: &str) {
         "failure"
     };
     finish(st, tenant, id, status, Some((q_details, tq_details))).await;
+}
+
+/// The @context the creating request was expanded with (6.3.5), resolved
+/// within the Snapshot's Tenant (5.5.10); the core context for a Snapshot
+/// stored without one, or one whose context no longer loads.
+async fn snapshot_context(
+    st: &AppState,
+    tenant: &TenantId,
+    meta: &Value,
+) -> std::sync::Arc<antares_jsonld::Context> {
+    match meta.get("__context").filter(|v| !v.is_null()) {
+        Some(v) => st
+            .loader
+            .resolve_quiet_for(tenant, v)
+            .await
+            .unwrap_or_else(|_| st.loader.core()),
+        None => st.loader.core(),
+    }
 }
 
 /// One 5.2.23 Query executed per the DISTRIBUTED query behaviour
@@ -793,6 +974,7 @@ async fn run_temporal_query(
     synth: &TenantId,
     id: &str,
     q: &Value,
+    ctx: &antares_jsonld::Context,
     budget: usize,
 ) -> Result<usize, NgsiError> {
     let qo = q
@@ -807,14 +989,13 @@ async fn run_temporal_query(
     // whole Evolution would hand a snapshot reader history the query never
     // asked for.
     let tq = crate::temporalq::TemporalQ::from_params(&vp, true)?;
-    let ctx = st.loader.core();
     let attrs: Option<Vec<String>> = vp
         .get("attrs")
         .map(|a| a.split(',').map(|t| ctx.expand_key(t.trim())).collect());
     let tf = antares_store::filter::TemporalFilter {
         attrs: attrs.as_deref(),
         range: tq.as_ref().map(|t| antares_store::filter::InstanceRange {
-            timerel: &t.timerel,
+            timerel: t.timerel.as_str(),
             time_at: &t.time_at,
             end_time_at: t.end_time_at.as_deref(),
             timeproperty: &t.timeproperty,
@@ -828,6 +1009,17 @@ async fn run_temporal_query(
     if let Ok(v) = tenant.as_str().parse() {
         headers.insert("NGSILD-Tenant", v);
     }
+    // The query expands its terms with `ctx`, passed below; a URL context
+    // rides as the Link a request carries (6.3.5) as well, which a Context
+    // Source the query reaches is handed.
+    if let Some(url) = ctx.source.as_str() {
+        let link = format!(
+            "<{url}>; rel=\"http://www.w3.org/ns/json-ld#context\"; type=\"application/ld+json\""
+        );
+        if let Ok(v) = link.parse() {
+            headers.insert("Link", v);
+        }
+    }
     // 5.16.1.4: "If the size of the respective results require pagination,
     // all pages are to be retrieved completely."
     let mut n = 0usize;
@@ -835,7 +1027,7 @@ async fn run_temporal_query(
     loop {
         // a snapshot deleted (or evicted) mid-fill stops the paging; what is
         // already copied is reaped by the caller
-        if snap_get(st, tenant, id).await.is_none() {
+        if matches!(snap_get(st, tenant, id).await, Ok(None)) {
             break;
         }
         vp.insert("limit".into(), st.max_limit.to_string());
@@ -855,6 +1047,7 @@ async fn run_temporal_query(
             &headers,
             &crate::policy::Filter::default(),
             Some(&mut merged),
+            Some(std::sync::Arc::new(ctx.clone())),
         )
         .await
         .map_err(|e| match e {
@@ -949,8 +1142,13 @@ async fn finish(
     status: &str,
     details: Option<(Vec<Value>, Vec<Value>)>,
 ) {
-    let Some(mut meta) = snap_get(st, tenant, id).await else {
-        return;
+    let mut meta = match snap_get(st, tenant, id).await {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("snapshot {id} unreadable, status {status} not written: {e}");
+            return;
+        }
     };
     if let Some(o) = meta.as_object_mut() {
         o.insert("snapshotStatus".into(), Value::String(status.into()));
@@ -967,6 +1165,45 @@ async fn finish(
     if let Some(meta) = snap_put(st, tenant, &meta, FINISH_MEMBERS).await {
         send_notification(st, &meta).await;
     }
+}
+
+/// A Snapshot still `preparing` when this process starts has no fill
+/// running: fills run in the process that created them, and a single
+/// process (the local bus) has just started. Each such Snapshot is
+/// finished as a failure, the status 5.16 gives a fill that did not
+/// complete, so it does not stay `preparing` until it expires and its
+/// clones settle instead of waiting on it. The number finished is returned.
+pub async fn fail_unfinished_snapshots(st: &AppState) -> usize {
+    let Ok(tenants) = st.store.tenant_ids().await else {
+        return 0;
+    };
+    let mut n: usize = 0;
+    for name in tenants {
+        let Ok(tenant) = TenantId::new(&name) else {
+            continue;
+        };
+        let mut preparing = Vec::new();
+        let walked = crate::csource::walk_docs(st, &tenant, Kind::Snapshot, |meta| {
+            if is_snapshot(&meta)
+                && meta.get("snapshotStatus").and_then(Value::as_str) == Some("preparing")
+            {
+                if let Some(id) = meta.get("id").and_then(Value::as_str) {
+                    preparing.push(id.to_owned());
+                }
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(e) = walked {
+            tracing::warn!("snapshots of tenant {name} not walked at start: {e}");
+            continue;
+        }
+        for id in preparing {
+            finish(st, &tenant, &id, "failure", None).await;
+            n = n.saturating_add(1);
+        }
+    }
+    n
 }
 
 /// 5.16.6 / 5.3.4 SnapshotNotification (sent only when endpoint is set).
@@ -1061,15 +1298,38 @@ pub async fn purge_snapshots(
             ))
             .into());
         }
+        // `endpoint` (its userinfo) and `receiverInfo` are the credentials
+        // the 5.16.6 notification is sent with, which every read answers
+        // masked (`present`). A purge matching on them answers 204 either
+        // way and shows by which snapshots are gone whether a guessed
+        // token matched, so a q may not name them.
+        if let Some(secret) = ast
+            .attribute_paths()
+            .into_iter()
+            .find(|a| ["endpoint", "receiverInfo"].contains(a))
+        {
+            return Err(bad(format!(
+                "purge q may not filter on {secret:?}: it holds the notification \
+                 credentials (5.16.7.4)"
+            ))
+            .into());
+        }
         let ctx = st.loader.core();
+        // a listing that fails purges nothing, and says so: a 204 here
+        // would report a purge that never ran
         let victims: Vec<Value> = st
             .store
             .list(&tenant, Kind::Snapshot)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
-            .filter(|meta| is_snapshot(meta) && crate::registry::csf_matches(&ast, meta, &ctx))
+            .filter(|meta| is_snapshot(meta) && purge_q_matches(&ast, meta, &ctx))
             .collect();
+        // Table 13.2.3.2-2: "a filter not matching any Snapshots"
+        if victims.is_empty() {
+            return Err(
+                NgsiError::ResourceNotFound("no snapshot matches the filter".into()).into(),
+            );
+        }
         for meta in victims {
             if let Some(id) = meta.get("id").and_then(Value::as_str) {
                 snap_remove(&st, &tenant, id, &meta).await;
@@ -1109,7 +1369,7 @@ pub async fn retrieve_snapshot(
         gate!(st, &tenant, &headers, "5.16.3", ids: &[&id]).await?;
         let accept = parse_accept(&headers)?;
         let meta = snap_get(&st, &tenant, &id)
-            .await
+            .await?
             .ok_or_else(|| NgsiError::ResourceNotFound(format!("snapshot {id} not found")))?;
         let ctx = st.loader.core();
         Ok::<_, ApiError>(respond(
@@ -1134,41 +1394,33 @@ pub async fn update_snapshot(
         let tenant = open_snapshot(&params, &headers, &id)?;
         gate!(st, &tenant, &headers, "5.16.4", ids: &[&id]).await?;
         let accept = parse_accept(&headers)?;
-        // 5.16.4.4 binds this operation to 5.5.4, hence to the 6.3.5 rules
-        let v = parse_body(&st, &headers, &body, BodyKind::Standard)
+        // 5.16.4.4 binds this operation to 5.5.4, hence to the 6.3.5 rules;
+        // a PATCH may name its body application/merge-patch+json (6.3.4)
+        let v = parse_body(&st, &headers, &body, BodyKind::MergePatch)
             .await?
             .value;
         let frag = validate(&v, Mode::Update)?;
-        let mut meta = snap_get(&st, &tenant, &id)
-            .await
-            .ok_or_else(|| NgsiError::ResourceNotFound(format!("snapshot {id} not found")))?;
-        if let Some(o) = meta.as_object_mut() {
-            // 5.16.4.4 / 5.5.8 merge of the updatable members
-            for k in [
-                "snapshotLifetime",
-                "snapshotPriority",
-                "endpoint",
-                "receiverInfo",
-            ] {
-                match frag.get(k) {
-                    None => {}
-                    Some(Value::Null) => {
-                        o.remove(k);
-                    }
-                    Some(v) => {
-                        o.insert(k.into(), v.clone());
-                    }
-                }
-            }
-            if frag.contains_key("snapshotLifetime") {
-                // "it is possible to indirectly update expiresAt" (5.2.41)
-                o.insert("expiresAt".into(), Value::String(expires_at(o)?));
-            }
-            o.insert("modifiedAt".into(), Value::String(now_iso()));
-        }
-        let meta = snap_put(&st, &tenant, &meta, UPDATE_MEMBERS)
-            .await
-            .ok_or_else(|| NgsiError::ResourceNotFound(format!("snapshot {id} not found")))?;
+        let gone = || NgsiError::ResourceNotFound(format!("snapshot {id} not found"));
+        snap_get(&st, &tenant, &id).await?.ok_or_else(gone)?;
+        // merged onto the document as stored at the write, under its row
+        // lock: two updates of different members keep each other's
+        let meta = match st
+            .store
+            .mutate(&tenant, Kind::Snapshot, &id, |d| {
+                let Some(o) = d.as_object_mut() else {
+                    return Err(NgsiError::InternalError(
+                        "stored snapshot is not a JSON object".into(),
+                    ));
+                };
+                merge_update(o, frag.clone())?;
+                Ok(d.clone())
+            })
+            .await?
+        {
+            None => return Err(gone().into()),
+            Some(Err(e)) => return Err(e.into()),
+            Some(Ok(meta)) => meta,
+        };
         // 5.16.6: notifications are also sent after any status update
         let (st2, meta2) = (st.clone(), meta.clone());
         crate::spawn(async move {
@@ -1196,7 +1448,7 @@ pub async fn delete_snapshot(
         let tenant = open_snapshot(&params, &headers, &id)?;
         gate!(st, &tenant, &headers, "5.16.5", ids: &[&id]).await?;
         let meta = snap_get(&st, &tenant, &id)
-            .await
+            .await?
             .ok_or_else(|| NgsiError::ResourceNotFound(format!("snapshot {id} not found")))?;
         snap_remove(&st, &tenant, &id, &meta).await;
         Ok::<_, ApiError>(no_content(&tenant))
@@ -1217,7 +1469,7 @@ pub async fn clone_snapshot(
         let tenant = open_snapshot(&params, &headers, &id)?;
         gate!(st, &tenant, &headers, "5.16.2", ids: &[&id]).await?;
         let src = snap_get(&st, &tenant, &id)
-            .await
+            .await?
             .ok_or_else(|| NgsiError::ResourceNotFound(format!("snapshot {id} not found")))?;
         // 5.16.2.3 makes the clone body optional; a body that IS sent obeys
         // the 6.3.5 @context rules
@@ -1240,12 +1492,15 @@ pub async fn clone_snapshot(
         // a clone is a new snapshot: 5.5.15 resource pressure applies to it
         // exactly as it does to a create, so cloning cannot grow the
         // registry past the cap
-        evict_over_cap(&st, &tenant, &new_id).await;
+        if let Err(e) = evict_over_cap(&st, &tenant, &new_id).await {
+            snap_remove(&st, &tenant, &new_id, &meta).await;
+            return Err(e.into());
+        }
         let (st2, t2, sid, nid) = (st.clone(), tenant.clone(), id.clone(), new_id.clone());
         crate::spawn(async move {
             clone_fill(&st2, &t2, &sid, &nid).await;
         });
-        Ok::<_, ApiError>(created(format!("/ngsi-ld/v1/snapshots/{new_id}"), &tenant))
+        Ok::<_, ApiError>(accepted(&new_id, &tenant))
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -1256,27 +1511,39 @@ pub async fn clone_snapshot(
 /// that ends in `failure` or disappears makes the clone a `failure`. The
 /// copy stops at the same ceiling a fill does (5.5.6).
 async fn clone_fill(st: &AppState, tenant: &TenantId, src_id: &str, new_id: &str) {
+    let mut looked = 0u32;
     let src = loop {
-        let Some(src) = snap_get(st, tenant, src_id).await else {
-            finish(st, tenant, new_id, "failure", None).await;
-            return;
-        };
-        if src.get("snapshotStatus").and_then(Value::as_str) != Some("preparing") {
-            break src;
+        match snap_get(st, tenant, src_id).await {
+            Ok(None) => {
+                finish(st, tenant, new_id, "failure", None).await;
+                return;
+            }
+            Ok(Some(src))
+                if src.get("snapshotStatus").and_then(Value::as_str) != Some("preparing") =>
+            {
+                break src;
+            }
+            Ok(Some(_)) => {}
+            // a read that failed says nothing about the source: look again
+            Err(e) => tracing::warn!("snapshot {src_id} unreadable while cloned: {e}"),
         }
-        if snap_get(st, tenant, new_id).await.is_none() {
+        if matches!(snap_get(st, tenant, new_id).await, Ok(None)) {
             return;
         }
+        let wait = clone_poll_ms(looked);
+        looked = looked.saturating_add(1);
         // the browser's own timer on wasm32 (tokio time has no reactor there)
         #[cfg(not(target_arch = "wasm32"))]
-        tokio::time::sleep(std::time::Duration::from_millis(CLONE_POLL_MS.into())).await;
+        tokio::time::sleep(std::time::Duration::from_millis(wait.into())).await;
         #[cfg(target_arch = "wasm32")]
-        gloo_timers::future::TimeoutFuture::new(CLONE_POLL_MS).await;
+        gloo_timers::future::TimeoutFuture::new(wait).await;
     };
     let (Some(from), Some(to)) = (
         synth_tenant(&src),
         snap_get(st, tenant, new_id)
             .await
+            .ok()
+            .flatten()
             .as_ref()
             .and_then(synth_tenant),
     ) else {
@@ -1302,6 +1569,20 @@ async fn clone_fill(st: &AppState, tenant: &TenantId, src_id: &str, new_id: &str
 
 /// How often a clone looks whether its source finished preparing.
 const CLONE_POLL_MS: u32 = 50;
+
+/// The longest a clone waits between two looks: a source that stays
+/// `preparing` for long (a fill that died with its broker never finishes)
+/// costs two reads per this period, not per [`CLONE_POLL_MS`], until it
+/// expires.
+const CLONE_POLL_MAX_MS: u32 = 5_000;
+
+/// The wait before look `n + 1`: [`CLONE_POLL_MS`], doubling up to
+/// [`CLONE_POLL_MAX_MS`].
+fn clone_poll_ms(n: u32) -> u32 {
+    CLONE_POLL_MS
+        .saturating_mul(1u32.checked_shl(n.min(16)).unwrap_or(u32::MAX))
+        .min(CLONE_POLL_MAX_MS)
+}
 
 /// Copy every Entity (one `list_page` at a time) and every Temporal
 /// Evolution of `from` into `to`, at most `cap` documents of each. An
@@ -1404,11 +1685,15 @@ async fn scoped(
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
-    let Some(meta) = snap_get(st, &tenant, sid).await else {
-        return ApiError::from(NgsiError::ResourceNotFound(format!(
-            "snapshot {sid} not found"
-        )))
-        .into_response();
+    let meta = match snap_get(st, &tenant, sid).await {
+        Ok(Some(meta)) => meta,
+        Ok(None) => {
+            return ApiError::from(NgsiError::ResourceNotFound(format!(
+                "snapshot {sid} not found"
+            )))
+            .into_response()
+        }
+        Err(e) => return ApiError::from(e).into_response(),
     };
     let Some(synth) = synth_tenant(&meta) else {
         return ApiError::from(NgsiError::InternalError("snapshot without tenant".into()))
@@ -1441,11 +1726,32 @@ fn fill_cap(st: &AppState) -> usize {
     st.max_limit.saturating_mul(100)
 }
 
+/// 5.16.7.4: the purge `q` over one Snapshot's members, each a Property of
+/// a pseudo-Entity, the timestamps among them: the registration csf wrapper
+/// drops `createdAt`/`modifiedAt` (a registration filters on its own Context
+/// Source Properties), which left a purge by age matching nothing.
+fn purge_q_matches(q: &antares_ql::QNode, meta: &Value, ctx: &antares_jsonld::Context) -> bool {
+    let Some(obj) = meta.as_object() else {
+        return false;
+    };
+    let mut pseudo = serde_json::Map::new();
+    pseudo.insert("id".into(), obj.get("id").cloned().unwrap_or(Value::Null));
+    pseudo.insert("type".into(), json!(["Snapshot"]));
+    for (k, v) in obj {
+        if k == "id" || k == "type" || k.starts_with("__") {
+            continue;
+        }
+        pseudo.insert(ctx.expand_key(k), json!([{"type": "Property", "value": v}]));
+    }
+    antares_ql::eval::eval_q(q, &Value::Object(pseudo), ctx, &|_| None)
+}
+
 /// 5.16.1.4 + 5.5.15: the copied data is reachable only through its snapshot
 /// document, so a fill whose snapshot was deleted (or evicted under resource
 /// pressure) must stop and free what it already copied.
 async fn fill_cancelled(st: &AppState, tenant: &TenantId, id: &str, synth: &TenantId) -> bool {
-    if snap_get(st, tenant, id).await.is_some() {
+    // only a snapshot known to be gone cancels: a failed read does not
+    if !matches!(snap_get(st, tenant, id).await, Ok(None)) {
         return false;
     }
     purge_synth(st, synth).await;
@@ -1494,6 +1800,44 @@ mod clause_5_16 {
         crate::wired_state("antares-snapshots").await
     }
 
+    /// A Snapshot left `preparing` by a previous life of a single-process
+    /// broker is finished as a failure at start; a finished one is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_left_preparing_is_failed_at_start() {
+        let st = state().await;
+        let t = TenantId::default();
+        for (id, status) in [
+            ("urn:ngsi-ld:Snapshot:left", "preparing"),
+            ("urn:ngsi-ld:Snapshot:done", "success"),
+        ] {
+            st.store
+                .create(
+                    &t,
+                    Kind::Snapshot,
+                    id,
+                    json!({"id": id, "type": "Snapshot", "snapshotStatus": status,
+                           "expiresAt": "2999-01-01T00:00:00Z"}),
+                )
+                .await
+                .expect("seed");
+        }
+        assert_eq!(fail_unfinished_snapshots(&st).await, 1);
+        let status = |id: &'static str| {
+            let st = st.clone();
+            let t = t.clone();
+            async move {
+                st.store
+                    .get(&t, Kind::Snapshot, id)
+                    .await
+                    .expect("get")
+                    .expect("doc")["snapshotStatus"]
+                    .clone()
+            }
+        };
+        assert_eq!(status("urn:ngsi-ld:Snapshot:left").await, json!("failure"));
+        assert_eq!(status("urn:ngsi-ld:Snapshot:done").await, json!("success"));
+    }
+
     /// 5.16 with RFC 9110 §9.2.1: reading an expired Snapshot must not
     /// write. The meta row survives the read; the sweep is what frees it,
     /// its reverse-index entry and the synthetic tenant's data.
@@ -1519,7 +1863,10 @@ mod clause_5_16 {
             .await
             .expect("seed index");
 
-        assert!(snap_get(&st, &t, id).await.is_none(), "5.16: not served");
+        assert!(
+            snap_get(&st, &t, id).await.expect("read").is_none(),
+            "5.16: not served"
+        );
         assert!(
             st.store
                 .get(&t, Kind::Snapshot, id)
@@ -1585,7 +1932,10 @@ mod clause_5_16 {
             .expect("seed marker");
 
         assert_eq!(sweep_expired_snapshots(&st, &t).await, 0);
-        assert!(snap_get(&st, &t, live).await.is_some(), "live one survives");
+        assert!(
+            snap_get(&st, &t, live).await.expect("read").is_some(),
+            "live one survives"
+        );
         assert!(
             st.store
                 .get(&t, Kind::Snapshot, "snap-default-marker")
@@ -1633,6 +1983,80 @@ mod clause_5_16 {
         (status, headers, body)
     }
 
+    /// 5.16.4.4 modifies the Snapshot "as mandated by clause 5.5.8": a
+    /// member whose value is an NGSI-LD Null (JSON null or
+    /// "urn:ngsi-ld:null") is removed, and 6.3.4 lets a PATCH name its body
+    /// application/merge-patch+json. The type checks refused the null with
+    /// 400, the literal "urn:ngsi-ld:null" was stored as the endpoint, and a
+    /// merge-patch body was 415.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clause_5_16_4_4_an_ngsi_ld_null_removes_a_member() {
+        let st = state().await;
+        let snap = json!({"type": "Snapshot", "endpoint": "http://127.0.0.1:9/n",
+            "snapshotPriority": 3, "snapshotLifetime": "PT1H",
+            "receiverInfo": [{"key": "X-A", "value": "1"}],
+            "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
+        let (status, headers, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &snap).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
+        let loc = header(&headers, "Location").expect("Location").to_owned();
+        let patch = json!({"endpoint": null, "receiverInfo": "urn:ngsi-ld:null",
+            "snapshotPriority": null, "snapshotLifetime": "urn:ngsi-ld:null"});
+        let (status, _, body) = send(
+            &st,
+            "PATCH",
+            &loc,
+            Some(("application/merge-patch+json", patch.to_string())),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for k in ["endpoint", "receiverInfo", "snapshotLifetime"] {
+            assert!(body.get(k).is_none(), "{k} not removed: {body}");
+        }
+        assert_eq!(body["snapshotPriority"], 5, "the default priority: {body}");
+        // a null where no update removes it stays a wrong type
+        let mut bad = snap.clone();
+        bad["endpoint"] = Value::Null;
+        let (status, _, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{b}");
+    }
+
+    /// 5.16.6 notifies by HTTP POST: an endpoint written `http:user:pass@host`
+    /// (no `//`) is refused on create and on update, without the credential
+    /// in the answer; stored, its userinfo would be neither masked nor sealed
+    /// and reqwest would still send it.
+    #[tokio::test]
+    async fn an_endpoint_without_the_double_slash_is_refused_unechoed() {
+        let st = state().await;
+        let uri = "http:hook:pa55word@localhost:1/n";
+        let snap = json!({"type": "Snapshot", "endpoint": uri,
+            "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
+        let (status, _, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &snap).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{b}");
+        assert!(
+            !b.to_string().contains("pa55word"),
+            "the credential was echoed"
+        );
+        let ok = json!({"type": "Snapshot",
+            "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
+        let (status, headers, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &ok).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
+        let loc = header(&headers, "Location").expect("Location").to_owned();
+        let (status, _, b) = send(
+            &st,
+            "PATCH",
+            &loc,
+            Some(("application/json", json!({"endpoint": uri}).to_string())),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{b}");
+        assert!(
+            !b.to_string().contains("pa55word"),
+            "the credential was echoed"
+        );
+    }
+
     async fn post_json(st: &AppState, path: &str, doc: &Value) -> (StatusCode, HeaderMap, Value) {
         send(
             st,
@@ -1653,7 +2077,7 @@ mod clause_5_16 {
         let doc = json!({"type": "Snapshot",
             "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
         let (status, headers, body) = post_json(st, "/ngsi-ld/v1/snapshots", &doc).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let loc = header(&headers, "Location").expect("Location").to_owned();
         for _ in 0..200 {
             let (_, _, b) = send(st, "GET", &loc, None, &[]).await;
@@ -1771,7 +2195,7 @@ mod clause_5_16 {
             "snapshotPriority": 3,
             "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]});
         let (status, _, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &doc).await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         doc["snapshotPriority"] = json!(9);
         let (status, _, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &doc).await;
         assert_eq!(status, StatusCode::CONFLICT, "{b}");
@@ -1845,7 +2269,7 @@ mod clause_5_16 {
             &[],
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         let loc = header(&headers, "Location").expect("Location").to_owned();
         let (_, _, got) = send(&st, "GET", &loc, None, &[]).await;
         assert!(
@@ -1883,7 +2307,7 @@ mod clause_5_16 {
                 "temporalQ": {"timerel": "after", "timeAt": "2000-01-01T00:00:00Z",
                     "timeproperty": "createdAt"}}]});
         let (status, headers, body) = post_json(&st, "/ngsi-ld/v1/snapshots", &doc).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let loc = header(&headers, "Location").expect("Location").to_owned();
         let mut ready = Value::Null;
         for _ in 0..200 {
@@ -2072,13 +2496,12 @@ mod clause_5_16 {
     async fn clause_5_16_1_4_lifetime_is_clamped_and_expiry_removes_the_snapshot() {
         let mut o = Map::new();
         o.insert("snapshotLifetime".into(), json!("P10Y"));
-        let exp = chrono::DateTime::parse_from_rfc3339(&expires_at(&o).expect("expiresAt"))
-            .expect("rfc3339")
-            .with_timezone(&chrono::Utc);
-        let limit = chrono::Utc::now() + chrono::Duration::seconds(MAX_LIFETIME_SECS);
+        let exp =
+            antares_model::datetime::parse(&expires_at(&o).expect("expiresAt")).expect("rfc3339");
+        let limit = time::OffsetDateTime::now_utc() + time::Duration::seconds(MAX_LIFETIME_SECS);
         assert!(exp <= limit, "the configured limit was not applied: {exp}");
         assert!(
-            exp > chrono::Utc::now() + chrono::Duration::days(6),
+            exp > time::OffsetDateTime::now_utc() + time::Duration::days(6),
             "the suggested lifetime was ignored: {exp}"
         );
         assert!(validate(
@@ -2188,7 +2611,7 @@ mod clause_5_16 {
             &[],
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let loc = header(&headers, "Location").expect("Location");
         loc.rsplit('/').next().expect("clone id").to_owned()
     }
@@ -2301,6 +2724,25 @@ mod clause_5_16 {
         assert_eq!(settled(&st, &cid).await["snapshotStatus"], "failure");
     }
 
+    /// A clone waiting on a source that stays `preparing` backs off: the
+    /// looks start at the poll period and level off at the ceiling, so a
+    /// source whose fill died costs a bounded rate of reads until it expires.
+    #[test]
+    fn a_clone_waiting_on_its_source_backs_off_to_a_ceiling() {
+        assert_eq!(clone_poll_ms(0), CLONE_POLL_MS);
+        assert_eq!(clone_poll_ms(1), 2 * CLONE_POLL_MS);
+        assert!((0..40).map(clone_poll_ms).all(|w| w <= CLONE_POLL_MAX_MS));
+        assert_eq!(clone_poll_ms(u32::MAX), CLONE_POLL_MAX_MS);
+        // a day of waiting is a few tens of thousands of looks, not 1.7 million
+        let mut waited = 0u64;
+        let mut looks = 0u32;
+        while waited < 86_400_000 {
+            waited += u64::from(clone_poll_ms(looks));
+            looks += 1;
+        }
+        assert!(looks < 20_000, "{looks}");
+    }
+
     /// 5.5.6: a clone stops at the fill ceiling of its own
     /// broker, whatever the source was filled under.
     #[tokio::test(flavor = "multi_thread")]
@@ -2325,7 +2767,7 @@ mod clause_5_16 {
         let t = TenantId::default();
         let sid = "urn:ngsi-ld:Snapshot:race";
         seeded_snapshot(&st, sid, "preparing").await;
-        let mut read_by_fill = snap_get(&st, &t, sid).await.expect("meta");
+        let mut read_by_fill = snap_get(&st, &t, sid).await.expect("read").expect("meta");
         let (status, _, b) = send(
             &st,
             "PATCH",
@@ -2369,7 +2811,7 @@ mod clause_5_16 {
             "temporalQ": {"timerel": "between", "timeAt": "2026-01-02T00:00:00Z",
                           "endTimeAt": "2026-01-04T00:00:00Z"}}]});
         let (status, headers, b) = post_json(&st, "/ngsi-ld/v1/snapshots", &doc).await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         let sid = header(&headers, "Location")
             .and_then(|l| l.rsplit('/').next())
             .expect("id")

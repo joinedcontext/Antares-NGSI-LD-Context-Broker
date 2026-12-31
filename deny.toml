@@ -19,8 +19,10 @@ allow = [
 [advisories]
 yanked = "deny"
 ignore = [
-    # paste: unmaintained proc-macro, build-time only, via tikv-jemalloc-ctl.
-    { id = "RUSTSEC-2024-0436", reason = "unmaintained build-time proc-macro via tikv-jemalloc-ctl; no runtime code" },
+    # curve25519-dalek 4.1.3 via async-nats (nkeys). Only the nightly AVX-512
+    # IFMA backend is affected and nothing here builds it. 4.1.4 clears the
+    # 7-day cooldown on 2027-01-02: update the lock and drop this line then.
+    { id = "RUSTSEC-2026-0620", reason = "nightly-only AVX-512 IFMA backend, not built; 4.1.4 is eligible from 2027-01-02" },
 ]
 
 [bans]

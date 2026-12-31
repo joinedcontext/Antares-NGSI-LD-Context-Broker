@@ -8,6 +8,7 @@ use crate::history::{
     retention_of, OwnRetention,
 };
 use crate::state::{AppState, OnChange, RecordMode, Recording, TemporalRecord};
+use antares_model::datetime::DateTimeExt;
 use antares_model::TenantId;
 use serde_json::json;
 use std::time::Duration;
@@ -46,6 +47,9 @@ fn a_duration_is_read_in_both_forms_within_its_bounds() {
         ("PT1H30M", 5400),
         ("P1DT12H", 129_600),
         ("PT90S", 90),
+        // the grammar of every other ISO 8601 duration the broker reads
+        ("P1W", 604_800),
+        ("P1M", 2_592_000),
         ("90s", 90),
         ("5m", 300),
         ("8h", 28_800),
@@ -54,7 +58,7 @@ fn a_duration_is_read_in_both_forms_within_its_bounds() {
         assert_eq!(parse_duration(raw), Ok(Duration::from_secs(secs)), "{raw}");
     }
     for bad in [
-        "", "P", "PT", "P1DT", "P1W", "PTxM", "PT5M3", "5", "5w", "xm", "PT5S",
+        "", "P", "PT", "P1DT", "PT1.5H", "PTxM", "PT5M3", "5", "5w", "xm", "PT5S",
     ] {
         assert!(
             parse_duration(bad).is_err(),
@@ -476,14 +480,12 @@ fn late_seconds_record_one_row_per_heartbeat_like_live_ones() {
         min_distance: None,
     };
     recording(&st, tn, ty[0], &[(LEVEL, mode)]);
-    let base = chrono::DateTime::parse_from_rfc3339("2026-10-21T22:00:00Z")
-        .expect("instant")
-        .to_utc();
+    let base = antares_model::datetime::parse("2026-10-21T22:00:00Z").expect("instant");
     let row = |millis: i64| {
         let at = base
-            .checked_add_signed(chrono::Duration::milliseconds(millis))
+            .checked_add(time::Duration::milliseconds(millis))
             .expect("instant");
-        let at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let at = at.to_utc_millis();
         admits_change(&st, &t, &ty, "urn:v", LEVEL, None, &level(5.0, &at))
     };
     let live = (0..=120)
@@ -512,5 +514,41 @@ fn late_seconds_record_one_row_per_heartbeat_like_live_ones() {
             &level(5.0, "2026-10-21T21:00:00Z")
         ),
         "a backfill an hour back is a row"
+    );
+}
+
+/// The `onChange` memory belongs to one broker and one Entity's life: a
+/// second broker in the process, and an Entity recreated after a delete,
+/// each record their first row again.
+#[tokio::test]
+async fn on_change_memory_ends_with_the_entity_and_stays_with_its_broker() {
+    let (a, b) = (state(), state());
+    let tn = "history-forget";
+    let t = TenantId::new(tn).expect("tenant");
+    let ty = ["https://x/Silo"];
+    let mode = OnChange {
+        heartbeat: Duration::from_secs(3600),
+        deadband: Some(0.5),
+        min_distance: None,
+    };
+    recording(&a, tn, ty[0], &[(LEVEL, mode)]);
+    recording(&b, tn, ty[0], &[(LEVEL, mode)]);
+    let row = |st: &AppState, at| admits_change(st, &t, &ty, "urn:s", LEVEL, None, &level(5.0, at));
+    assert!(row(&a, "2026-01-01T00:00:00Z"), "the first value is a row");
+    assert!(!row(&a, "2026-01-01T00:01:00Z"), "the same value again");
+    assert!(
+        row(&b, "2026-01-01T00:01:00Z"),
+        "another broker has recorded nothing of this Entity yet"
+    );
+    crate::history::mirror_delete_entity(&a, &t, "urn:s").await;
+    assert!(
+        row(&a, "2026-01-01T00:02:00Z"),
+        "the recreated Entity records its first row"
+    );
+    assert!(!row(&a, "2026-01-01T00:03:00Z"));
+    crate::history::forget_last_rows(&a, &t, None);
+    assert!(
+        row(&a, "2026-01-01T00:04:00Z"),
+        "a purged Tenant starts over"
     );
 }

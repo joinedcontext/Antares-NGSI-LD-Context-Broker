@@ -70,13 +70,41 @@ impl MqttEndpoint {
             Some((u, h)) => (Some(u), h),
             None => (None, authority),
         };
+        // RFC 3986 2.1: userinfo and path are percent-encoded, so a
+        // password holding `@` or `:` is written `%40` / `%3A`
+        let decoded = |part: &str, what: &str| {
+            percent_decoded(part).ok_or_else(|| {
+                bad(format!(
+                    "mqtt endpoint {safe:?}: {what} is not percent-encoded UTF-8"
+                ))
+            })
+        };
         let (username, password) = match userinfo {
             None => (None, None),
             Some(u) => match u.split_once(':') {
-                Some((user, pass)) => (Some(user.to_owned()), Some(pass.to_owned())),
-                None => (Some(u.to_owned()), None),
+                Some((user, pass)) => (
+                    Some(decoded(user, "the user")?),
+                    Some(decoded(pass, "the password")?),
+                ),
+                None => (Some(decoded(u, "the user")?), None),
             },
         };
+        let topic = decoded(topic, "the topic")?;
+        // MQTT 3.1.1 4.7.1 / MQTT 5 4.7.1: the Topic Name of a PUBLISH
+        // "MUST NOT contain wildcard characters": every delivery would fail
+        if topic.contains(['+', '#']) {
+            return Err(bad(format!(
+                "mqtt endpoint {safe:?}: a topic to publish to holds no wildcard ('+', '#')"
+            )));
+        }
+        // MQTT 3.1.1 1.5.3 / MQTT 5 1.5.4: a UTF-8 string MUST NOT hold
+        // U+0000 and SHOULD NOT hold the other control characters; the
+        // escapes are decoded above, so the decoded topic is the one checked
+        if topic.chars().any(char::is_control) {
+            return Err(bad(format!(
+                "mqtt endpoint {safe:?}: a topic holds no control character"
+            )));
+        }
         // Deliberately no IPv6-literal hosts — the binding's URI convention
         // (i.19) and the ETSI suite use hostnames; add bracket parsing when a
         // deployment needs it.
@@ -97,9 +125,31 @@ impl MqttEndpoint {
             password,
             host,
             port,
-            topic: topic.to_owned(),
+            topic,
         })
     }
+}
+
+/// `s` with its `%XX` escapes decoded; `None` for a malformed escape or a
+/// result that is not UTF-8.
+fn percent_decoded(s: &str) -> Option<String> {
+    if !s.contains('%') {
+        return Some(s.to_owned());
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%' {
+            let hex = std::str::from_utf8(b.get(i.saturating_add(1)..i.saturating_add(3))?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i = i.saturating_add(3);
+        } else {
+            out.push(c);
+            i = i.saturating_add(1);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Table 7.2-1 protocol parameters from `notification.endpoint.notifierInfo`.
@@ -189,24 +239,100 @@ macro_rules! options {
     }};
 }
 
+/// A configuration error on the way to a connect (the mqtts trust store) is
+/// no timeout: the attempt failed without waiting on the broker.
+impl From<NgsiError> for crate::DeliveryError {
+    fn from(e: NgsiError) -> Self {
+        Self::failed(e.to_string())
+    }
+}
+
+/// An MQTT ClientID unique across every process that talks to one server.
+/// A server disconnects the older session when a second one claims its
+/// ClientID (MQTT 3.1.1 3.1.4, MQTT 5 3.1.4), and in a container every
+/// replica is PID 1 with its counter at 0, so the process id cannot tell
+/// two replicas apart: a random per-process part does, and the counter
+/// tells the connections of one process apart.
+fn client_id(kind: &str, seq: &std::sync::atomic::AtomicU64) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // RandomState is keyed from the OS random source: no new dependency
+    let nonce = *NONCE.get_or_init(|| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.finish()
+    });
+    format!(
+        "{kind}-{nonce:016x}-{}",
+        seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 /// The mqtts trust store, built ONCE per process. Loading the platform
-/// certificate store on every connect is wasted work, and rumqttc's
-/// `TlsConfiguration::default()` panics when the store is unreadable — a
-/// bad cert bundle must fail the one delivery, not the broker.
+/// certificate store on every connect is wasted work, and a store that
+/// cannot be built must fail the one delivery, not the broker: the failure
+/// is cached, logged once, and every mqtts delivery reports it.
 fn shared_tls_config() -> Result<rumqttc::TlsConfiguration, NgsiError> {
     static TLS: std::sync::OnceLock<Option<rumqttc::TlsConfiguration>> = std::sync::OnceLock::new();
     TLS.get_or_init(|| {
-        // `TlsConfiguration::default()` is the only rumqttc constructor
-        // that loads the platform trust store, and it panics on failure —
-        // contain that so a broken cert bundle degrades to failed mqtts
-        // deliveries instead of killing the process. The failure is cached:
-        // a store unreadable at first use will not become readable later.
-        std::panic::catch_unwind(rumqttc::TlsConfiguration::default)
-            .map_err(|_| tracing::error!("mqtts: loading the platform certificate store failed"))
-            .ok()
+        let roots = trust_store(std::env::var("ANTARES_EXTRA_CA_FILE").ok().as_deref())
+            .map_err(|e| tracing::error!("mqtts trust store: {e}"))
+            .ok()?;
+        // the builder takes the process's crypto provider and panics
+        // without one; contained like the store itself
+        #[allow(deprecated)] // `builder()`: the process's provider is the one wanted
+        std::panic::catch_unwind(|| {
+            rumqttc::TlsConfiguration::Rustls(std::sync::Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            ))
+        })
+        .map_err(|_| tracing::error!("mqtts: no TLS crypto provider is installed"))
+        .ok()
     })
     .clone()
     .ok_or_else(|| NgsiError::InternalError("mqtts trust store unavailable".into()))
+}
+
+/// The mqtts trust anchors: the platform certificate store, widened by the
+/// PEM bundle of `ANTARES_EXTRA_CA_FILE` (`extra`) as every HTTPS client of
+/// the broker is, so an MQTT broker behind a private CA verifies. The
+/// broker refuses to start on a bundle it cannot read; here an unusable one
+/// is an error, never a silent fallback to the platform store alone.
+fn trust_store(extra: Option<&str>) -> Result<rustls::RootCertStore, String> {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    if !native.errors.is_empty() {
+        tracing::warn!(
+            "mqtts: {} platform certificate(s) or location(s) unreadable",
+            native.errors.len()
+        );
+    }
+    roots.add_parsable_certificates(native.certs);
+    if let Some(path) = extra {
+        let pem = std::fs::read(path)
+            .map_err(|e| format!("ANTARES_EXTRA_CA_FILE {path}: unreadable ({e})"))?;
+        let mut added = 0usize;
+        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
+            let cert =
+                cert.map_err(|e| format!("ANTARES_EXTRA_CA_FILE {path}: not a PEM bundle ({e})"))?;
+            roots
+                .add(cert)
+                .map_err(|e| format!("ANTARES_EXTRA_CA_FILE {path}: unusable certificate ({e})"))?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(format!(
+                "ANTARES_EXTRA_CA_FILE {path}: holds no PEM certificate"
+            ));
+        }
+    }
+    if roots.is_empty() {
+        return Err("no trust anchor: the platform certificate store is empty".into());
+    }
+    Ok(roots)
 }
 
 /// Is egress to private/loopback ranges allowed? The MQTT destination is
@@ -236,9 +362,9 @@ async fn checked_addr(
     port: u16,
     policy: EgressPolicy,
     dns_timeout: Duration,
-) -> Result<std::net::SocketAddr, NgsiError> {
+) -> Result<std::net::SocketAddr, crate::DeliveryError> {
     let denied = || {
-        NgsiError::InternalError(format!(
+        crate::DeliveryError::failed(format!(
             "mqtt egress to {host}:{port} denied (instance metadata or private range)"
         ))
     };
@@ -251,9 +377,11 @@ async fn checked_addr(
         Err(_) => tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port)))
             .await
             .map_err(|_| {
-                NgsiError::InternalError(format!("mqtt egress: resolving {host} timed out"))
+                crate::DeliveryError::timeout(format!("mqtt egress: resolving {host} timed out"))
             })?
-            .map_err(|e| NgsiError::InternalError(format!("mqtt egress: resolving {host}: {e}")))?
+            .map_err(|e| {
+                crate::DeliveryError::failed(format!("mqtt egress: resolving {host}: {e}"))
+            })?
             .collect(),
     };
     addrs
@@ -300,10 +428,14 @@ impl Drop for Conn {
     }
 }
 
-/// MQTT delivery with a bounded per-endpoint connection pool (bounded
-/// WITH eviction; timeouts fixed at construction).
+/// MQTT delivery with a bounded connection pool (bounded WITH eviction;
+/// timeouts fixed at construction). A connection serves one publish at a
+/// time, so an endpoint keeps as many idle connections as it had publishes
+/// in flight, and `cap` bounds them all together: concurrent deliveries to
+/// one broker reuse their connections instead of each checkin replacing
+/// (and closing) the one before it.
 pub struct MqttSink {
-    pool: Mutex<HashMap<String, Conn>>,
+    pool: Mutex<HashMap<String, Vec<Conn>>>,
     cap: usize,
     timeout: Duration,
 }
@@ -325,12 +457,19 @@ impl MqttSink {
 
     /// Deliver one notification message. `message` is the 7.2 wrapper from
     /// [`build_message`], serialized by the caller once per subscription.
+    ///
+    /// # Errors
+    /// `timed_out` only when a deadline passed (name resolution, ConnAck,
+    /// the publish and its acknowledgement): that is the class the caller's
+    /// breaker counts. A refused connect (a ConnAck refusal for bad
+    /// credentials among them), an egress denial or a lost connection is a
+    /// broker that answered.
     pub async fn publish_message(
         &self,
         ep: &MqttEndpoint,
         params: MqttParams,
         message: &[u8],
-    ) -> Result<(), NgsiError> {
+    ) -> Result<(), crate::DeliveryError> {
         let key = pool_key(ep, params);
         // one retry with a fresh connection: a pooled client whose broker
         // restarted fails the first publish; a dead broker fails both.
@@ -359,21 +498,23 @@ impl MqttSink {
                 }
                 _ if attempt == 0 => continue, // drop conn, retry fresh
                 Ok(Ok(())) => {
-                    return Err(NgsiError::InternalError(
-                        "mqtt connection lost during publish".into(),
+                    return Err(crate::DeliveryError::failed(
+                        "mqtt connection lost during publish",
                     ))
                 }
-                Ok(Err(e)) => return Err(NgsiError::InternalError(format!("mqtt publish: {e}"))),
+                Ok(Err(e)) => {
+                    return Err(crate::DeliveryError::failed(format!("mqtt publish: {e}")))
+                }
                 Err(_) => {
-                    return Err(NgsiError::InternalError(format!(
+                    return Err(crate::DeliveryError::timeout(format!(
                         "mqtt publish to {}:{} timed out",
                         ep.host, ep.port
                     )))
                 }
             }
         }
-        Err(NgsiError::InternalError(
-            "mqtt publish exhausted its retry without a verdict".into(),
+        Err(crate::DeliveryError::failed(
+            "mqtt publish exhausted its retry without a verdict",
         ))
     }
 
@@ -395,11 +536,19 @@ impl MqttSink {
         }
     }
 
+    /// An idle live connection for `key`, the most recently used first.
     fn checkout(&self, key: &str) -> Option<Conn> {
-        self.pool
+        let mut pool = self
+            .pool
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idle = pool.get_mut(key)?;
+        idle.retain(|c| !c.pump.is_finished());
+        let conn = idle.pop();
+        if idle.is_empty() {
+            pool.remove(key);
+        }
+        conn
     }
 
     fn checkin(&self, key: String, mut conn: Conn) {
@@ -408,34 +557,45 @@ impl MqttSink {
             .pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pool.retain(|_, c| !c.pump.is_finished());
-        pool.insert(key, conn);
-        // bounded with eviction: drop the least-recently-used overflow.
-        while pool.len() > self.cap {
-            if let Some(oldest) = pool
+        for idle in pool.values_mut() {
+            idle.retain(|c| !c.pump.is_finished());
+        }
+        pool.retain(|_, idle| !idle.is_empty());
+        pool.entry(key).or_default().push(conn);
+        // bounded with eviction: drop the least-recently-used overflow
+        // (each Vec is in checkin order, so its front is its oldest).
+        while pool.values().map(Vec::len).sum::<usize>() > self.cap {
+            let Some(oldest) = pool
                 .iter()
-                .min_by_key(|(_, c)| c.last_used)
+                .filter_map(|(k, idle)| idle.first().map(|c| (k, c.last_used)))
+                .min_by_key(|(_, at)| *at)
                 .map(|(k, _)| k.clone())
-            {
-                pool.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some(idle) = pool.get_mut(&oldest) {
+                idle.remove(0);
+                if idle.is_empty() {
+                    pool.remove(&oldest);
+                }
             }
         }
     }
 
     /// Connect and wait for ConnAck (a dead broker must fail delivery, not
     /// queue forever), then hand the event loop to a pump task.
-    async fn connect(&self, ep: &MqttEndpoint, params: MqttParams) -> Result<Conn, NgsiError> {
-        // A monotonic counter, not a timestamp: `Instant::now().elapsed()` is
-        // ~0 for every caller, so two connects in one process would claim the
-        // same client id and the broker would kick the older session.
+    async fn connect(
+        &self,
+        ep: &MqttEndpoint,
+        params: MqttParams,
+    ) -> Result<Conn, crate::DeliveryError> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = format!(
-            "antares-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        let id = client_id("antares", &SEQ);
         let refused = |e: String| {
-            NgsiError::InternalError(format!("mqtt connect {}:{}: {e}", ep.host, ep.port))
+            crate::DeliveryError::failed(format!("mqtt connect {}:{}: {e}", ep.host, ep.port))
+        };
+        let timed_out = |_| {
+            crate::DeliveryError::timeout(format!("mqtt connect {}:{}: timeout", ep.host, ep.port))
         };
         // Egress policy first: resolve once, judge the answer, dial what was
         // judged. Nothing below opens a socket to an unchecked destination.
@@ -456,7 +616,7 @@ impl MqttSink {
                 }
             })
             .await
-            .map_err(|_| refused("connect timeout".into()))?
+            .map_err(timed_out)?
             .map_err(refused)?;
             let (ack, acks) = tokio::sync::mpsc::channel(16);
             let pump = tokio::spawn(async move {
@@ -491,7 +651,7 @@ impl MqttSink {
                 }
             })
             .await
-            .map_err(|_| refused("connect timeout".into()))?
+            .map_err(timed_out)?
             .map_err(refused)?;
             let (ack, acks) = tokio::sync::mpsc::channel(16);
             let pump = tokio::spawn(async move {
@@ -514,110 +674,6 @@ impl MqttSink {
             })
         }
     }
-}
-
-/// One message an inbound subscription received: the topic it was
-/// published on and its payload, as sent.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Inbound {
-    pub topic: String,
-    pub payload: Vec<u8>,
-}
-
-/// Subscribe to `ep.topic` and hand every message published there to `tx`,
-/// for an inbound bridge Channel. MQTT 5 only, at QoS 1, under the
-/// shared subscription `$share/{group}/{topic}` (MQTT 5.0 4.8.2): every
-/// broker replica binds the same Channels, and the server hands each message
-/// to one of them, so a sample is written once whatever the replica count.
-///
-/// The destination is judged by the egress policy before the first connect
-/// and the checked address is dialled, as for a notification. The event loop
-/// runs on the returned task: it reconnects after a dropped connection and
-/// subscribes again on every ConnAck (a clean start keeps no subscription).
-/// A full `tx` drops the message rather than stalling the event loop's
-/// keep-alive. Aborting the task closes the subscription.
-///
-/// # Errors
-/// The egress denial, or a broker that does not ConnAck within `timeout`.
-pub async fn listen(
-    ep: &MqttEndpoint,
-    group: &str,
-    tx: tokio::sync::mpsc::Sender<Inbound>,
-    timeout: Duration,
-) -> Result<tokio::task::JoinHandle<()>, NgsiError> {
-    use rumqttc::v5::mqttbytes::v5::Packet;
-    use rumqttc::v5::mqttbytes::QoS;
-    use rumqttc::v5::Event;
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = format!(
-        "antares-in-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    let addr = checked_addr(&ep.host, ep.port, egress_policy(), timeout).await?;
-    let opts = options!(
-        rumqttc::v5::MqttOptions,
-        id,
-        dial_host(ep, addr),
-        addr.port(),
-        ep
-    );
-    let (client, mut eventloop) = rumqttc::v5::AsyncClient::new(opts, 16);
-    let filter = format!("$share/{group}/{}", ep.topic);
-    let refused =
-        |e: String| NgsiError::InternalError(format!("mqtt connect {}:{}: {e}", ep.host, ep.port));
-    tokio::time::timeout(timeout, async {
-        loop {
-            match eventloop.poll().await {
-                Ok(Event::Incoming(Packet::ConnAck(_))) => return Ok(()),
-                Ok(_) => {}
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-    })
-    .await
-    .map_err(|_| refused("connect timeout".into()))?
-    .map_err(refused)?;
-    client
-        .subscribe(filter.clone(), QoS::AtLeastOnce)
-        .await
-        .map_err(|e| refused(e.to_string()))?;
-    let (host, port) = (ep.host.clone(), ep.port);
-    Ok(tokio::spawn(async move {
-        loop {
-            match eventloop.poll().await {
-                Ok(Event::Incoming(Packet::Publish(p))) => {
-                    let msg = Inbound {
-                        topic: String::from_utf8_lossy(&p.topic).into_owned(),
-                        payload: p.payload.to_vec(),
-                    };
-                    match tx.try_send(msg) {
-                        Ok(()) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                            tracing::debug!(
-                                "mqtt inbound {host}:{port}: queue full, message dropped"
-                            );
-                        }
-                    }
-                }
-                Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    if client
-                        .subscribe(filter.clone(), QoS::AtLeastOnce)
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("mqtt inbound {host}:{port}: {e}; reconnecting in 5 s");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            }
-        }
-    }))
 }
 
 /// Clause 7: the mqtt(s) binding. `parse_endpoint` holds Table 7.2-1 (the
@@ -659,10 +715,7 @@ impl crate::NotificationSink for MqttSink {
             };
             let msg = build_message(&out.body, &out.accept, Some(&out.link), &out.receiver_info);
             let bytes = antares_model::ordered_vec(&msg);
-            self.publish_message(&ep, params, &bytes)
-                .await
-                // broker/socket-level failure — keep the timeout guard
-                .map_err(|e| crate::DeliveryError::timeout(e.to_string()))
+            self.publish_message(&ep, params, &bytes).await
         })
     }
 }
@@ -670,7 +723,105 @@ impl crate::NotificationSink for MqttSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A throwaway self-signed CA (P-256, no key anywhere): a private CA the
+    /// platform store does not hold.
+    const TEST_CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBlTCCATugAwIBAgIUa7AzBbKAdXvBSalVcq7epB5IqNowCgYIKoZIzj0EAwIw
+HzEdMBsGA1UEAwwUYW50YXJlcyB0ZXN0IG1xdHQgY2EwIBcNMjYxMTE3MTUxNDQ0
+WhgPMjEyNjEwMjQxNTE0NDRaMB8xHTAbBgNVBAMMFGFudGFyZXMgdGVzdCBtcXR0
+IGNhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFxQ5/YP8nVdUXkG4D3X7+RNR
+BuuQA5lEa2VSyjtabq8yP89Em2zvP6N3K6ABJ8wfebwDMCaO23ONe8gfcl01AaNT
+MFEwHQYDVR0OBBYEFNEz3+/pMGv6AiD28/3BsaTXlTeMMB8GA1UdIwQYMBaAFNEz
+3+/pMGv6AiD28/3BsaTXlTeMMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwID
+SAAwRQIhAM7oiDAj79MGrXc/tSDGdyaHjK31vzB5ZwFxSFfK2mlTAiB6CGfKBPVK
+NnXaMvcbRHGLmtb5/8L1jT0DUwrxMvXhsg==
+-----END CERTIFICATE-----
+";
+
+    /// mqtts trusts what every HTTPS client of the broker trusts: the
+    /// platform store widened by ANTARES_EXTRA_CA_FILE. A bundle that
+    /// cannot widen it is an error naming the variable, not a store that
+    /// silently lacks the private CA.
+    #[test]
+    fn the_mqtts_trust_store_takes_the_extra_ca_file() {
+        let dir = std::env::temp_dir().join(format!("antares-mqtt-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, TEST_CA).expect("write");
+        let junk = dir.join("junk.pem");
+        std::fs::write(&junk, "no certificate in here").expect("write");
+        let platform = trust_store(None).map(|r| r.len()).unwrap_or(0);
+        let widened = trust_store(ca.to_str()).expect("the bundle widens the store");
+        assert_eq!(widened.len(), platform + 1, "the private CA is trusted");
+        for bad in [junk.to_str(), Some("/nonexistent/ca.pem")] {
+            let e = trust_store(bad).expect_err("unusable bundle");
+            assert!(e.contains("ANTARES_EXTRA_CA_FILE"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use serde_json::json;
+
+    /// Two replicas are both PID 1 with their counters at 0: the ClientID
+    /// carries a random per-process part, not the process id, so they do not
+    /// claim the same session; one process still numbers its connections.
+    #[test]
+    fn client_ids_do_not_collide_across_replicas() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let a = client_id("antares", &SEQ);
+        let b = client_id("antares", &SEQ);
+        assert_ne!(a, b, "one process numbers its connections");
+        let pid = format!("-{}-", std::process::id());
+        assert!(!a.contains(&pid), "the process id names no replica: {a}");
+        let nonce = a.split('-').nth(1).unwrap_or_default();
+        assert_eq!(nonce.len(), 16, "{a}");
+        assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert!(b.starts_with(&format!("antares-{nonce}-")), "{b}");
+        assert!(client_id("antares-in", &SEQ).contains(nonce));
+    }
+
+    /// A Topic Name to publish to may hold no wildcard and no control
+    /// character, so such an endpoint is refused when the subscription is
+    /// created, not on every delivery; userinfo and topic are
+    /// percent-decoded (RFC 3986 2.1).
+    #[test]
+    fn wildcard_topic_is_refused_and_escapes_are_decoded() {
+        assert!(MqttEndpoint::parse("mqtt://broker/a/+/b").is_err());
+        assert!(MqttEndpoint::parse("mqtt://broker/a/#").is_err());
+        assert!(
+            MqttEndpoint::parse("mqtt://broker/a/%23").is_err(),
+            "an escaped #"
+        );
+        let e = MqttEndpoint::parse("mqtt://us%65r:p%40ss%3Aw@broker/t%2Fx").expect("parse");
+        assert_eq!(e.username.as_deref(), Some("user"));
+        assert_eq!(e.password.as_deref(), Some("p@ss:w"));
+        assert_eq!(e.topic, "t/x");
+        for bad in [
+            "mqtt://broker/t%",
+            "mqtt://broker/t%zz",
+            "mqtt://u:p%ff@broker/t",
+        ] {
+            assert!(MqttEndpoint::parse(bad).is_err(), "{bad}");
+        }
+        // a control character, escaped or not, is no part of a topic
+        for bad in [
+            "mqtt://broker/t%00",
+            "mqtt://broker/t%0Ax",
+            "mqtt://broker/t%1F",
+            "mqtt://broker/t%7F",
+            "mqtt://broker/t%C2%85",
+            "mqtt://broker/t\tx",
+        ] {
+            assert!(MqttEndpoint::parse(bad).is_err(), "{bad:?}");
+        }
+        // negative: an ordinary multi-level topic is untouched
+        assert_eq!(
+            MqttEndpoint::parse("mqtt://broker/city/air/no2")
+                .expect("parse")
+                .topic,
+            "city/air/no2"
+        );
+    }
 
     #[test]
     fn debug_never_prints_the_password() {
@@ -892,7 +1043,8 @@ mod tests {
             .publish_message(&silent, params, b"{}")
             .await
             .expect_err("no PUBACK, no delivery");
-        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(err.message.contains("timed out"), "{err:?}");
+        assert!(err.timed_out, "a silent broker ate the deadline");
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "{:?}",
@@ -904,6 +1056,45 @@ mod tests {
         sink.publish_message(&acking, params, b"{}")
             .await
             .expect("the PUBACK delivers");
+    }
+
+    /// Publishes in flight together to one broker each hold a connection;
+    /// back in the pool, all of them stay for the next round instead of
+    /// each checkin closing the one before it, and `cap` still bounds them.
+    #[tokio::test]
+    async fn concurrent_publishes_keep_their_connections() {
+        let params = MqttParams { qos: 1, v5: false };
+        let sink = std::sync::Arc::new(MqttSink::new(4, Duration::from_secs(2)));
+        let port = stub_broker(true).await;
+        let ep = MqttEndpoint::parse(&format!("mqtt://127.0.0.1:{port}/t")).expect("parse");
+        let key = pool_key(&ep, params);
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(sink.connect(&ep, params).await.expect("connect"));
+        }
+        for c in held {
+            sink.checkin(key.clone(), c);
+        }
+        let idle = |s: &MqttSink| s.pool.lock().expect("pool").get(&key).map_or(0, Vec::len);
+        assert_eq!(idle(&sink), 3, "a checkin closed the connection before it");
+        // a round of three publishes connects nothing new
+        let a = sink.checkout(&key).expect("idle");
+        let b = sink.checkout(&key).expect("idle");
+        let c = sink.checkout(&key).expect("idle");
+        assert!(sink.checkout(&key).is_none());
+        for conn in [a, b, c] {
+            sink.checkin(key.clone(), conn);
+        }
+        assert_eq!(idle(&sink), 3);
+        // the cap bounds every endpoint's idle connections together
+        for _ in 0..3 {
+            let conn = sink.connect(&ep, params).await.expect("connect");
+            sink.checkin(key.clone(), conn);
+        }
+        assert_eq!(idle(&sink), 4, "cap");
+        sink.publish_message(&ep, params, b"{}")
+            .await
+            .expect("delivered over a pooled connection");
     }
 
     /// The MQTT destination is client-supplied (`notification.endpoint.uri`,
@@ -918,7 +1109,8 @@ mod tests {
             .publish_message(&ep, MqttParams::default(), b"{}")
             .await
             .expect_err("the metadata range must never be dialled");
-        let msg = err.to_string();
+        assert!(!err.timed_out, "a denial is no timeout for the breaker");
+        let msg = err.message;
         assert!(
             msg.contains("denied"),
             "expected an egress denial, got: {msg}"
@@ -926,6 +1118,41 @@ mod tests {
         assert!(
             !msg.contains("hunter2"),
             "the endpoint password leaked into the delivery error: {msg}"
+        );
+    }
+
+    /// A broker that ANSWERS the CONNECT with a refusal (here "not
+    /// authorized", one tenant's wrong password) is alive: the failure is not
+    /// timeout-class, so it cannot trip the breaker other tenants' deliveries
+    /// to that broker share.
+    #[tokio::test]
+    async fn a_refused_connect_is_no_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                // CONNACK, return code 5: not authorized
+                let _ = s.write_all(&[0x20, 0x02, 0x00, 0x05]).await;
+                let _ = s.flush().await;
+            }
+        });
+        let sink = MqttSink::new(2, Duration::from_secs(5));
+        let ep = MqttEndpoint::parse(&format!("mqtt://u:wrong@127.0.0.1:{port}/t")).expect("parse");
+        let started = Instant::now();
+        let err = sink
+            .publish_message(&ep, MqttParams::default(), b"{}")
+            .await
+            .expect_err("a refused connect delivers nothing");
+        assert!(!err.timed_out, "{err:?}");
+        assert!(!err.message.contains("wrong"), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "answered, not waited out"
         );
     }
 
@@ -958,7 +1185,7 @@ mod tests {
             let e = checked_addr(host, 1883, OPEN, d)
                 .await
                 .expect_err("metadata range must be refused whatever the switch says");
-            assert!(e.to_string().contains("denied"), "{host}: {e}");
+            assert!(e.message.contains("denied"), "{host}: {e:?}");
         }
         // loopback and RFC 1918: allowed by default, refused when the
         // deployment turns private egress off
@@ -971,7 +1198,7 @@ mod tests {
         ] {
             let ok = checked_addr(host, 1883, OPEN, d)
                 .await
-                .unwrap_or_else(|e| panic!("{host} must be reachable by default: {e}"));
+                .unwrap_or_else(|e| panic!("{host} must be reachable by default: {e:?}"));
             assert_eq!(ok.port(), 1883);
             assert!(
                 checked_addr(host, 1883, CLOSED, d).await.is_err(),

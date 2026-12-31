@@ -75,6 +75,7 @@ Post Ordering Query Expecting
     ...    modules=json
     ${response}=    POST
     ...    url=${url}/${ENTITY_OPERATIONS_QUERY_ENDPOINT_PATH}
+    ...    params=local=true
     ...    json=${payload}
     ...    headers=${{ {"Content-Type": "application/json"} }}
     ...    expected_status=any

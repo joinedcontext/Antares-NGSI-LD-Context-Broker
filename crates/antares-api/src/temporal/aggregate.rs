@@ -2,6 +2,7 @@
 //! Aggregated temporal representation (4.5.19).
 
 use super::*;
+use antares_model::datetime::DateTimeExt;
 
 /// Aggregated representation (4.5.19): attr → `{type, <method>: [[v,start,end]]}`.
 /// Aggregation datatype class per 4.5.19.1 (Tables -1, -2, -3). Booleans
@@ -166,7 +167,7 @@ pub(super) fn render_aggregated(
     Ok(out)
 }
 
-type Moment = chrono::DateTime<chrono::FixedOffset>;
+type Moment = time::OffsetDateTime;
 /// One period: its start and its (exclusive) end.
 type Bucket = (Moment, Moment);
 /// The instances of one period, by their time.
@@ -197,7 +198,7 @@ fn aggregate_attr(
         return Ok(None);
     };
     let anchor = tq
-        .and_then(|tq| chrono::DateTime::parse_from_rfc3339(&tq.time_at).ok())
+        .and_then(|tq| antares_model::datetime::parse(&tq.time_at))
         .unwrap_or(earliest);
     // the row carried in from before the window holds from its start
     if held {
@@ -231,7 +232,7 @@ fn timed_rows<'a>(instances: &'a [Value], timeprop: &str) -> (Rows<'a>, Option<A
         let Some(t) = inst
             .get(timeprop)
             .and_then(Value::as_str)
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .and_then(antares_model::datetime::parse)
         else {
             continue;
         };
@@ -286,19 +287,19 @@ fn check_methods(
 /// edge of that range; 4.11 leaves the other open for `before` and
 /// `after`, so the data closes the open one. `times` is sorted.
 fn whole_range(times: &Rows<'_>, tq: Option<&TemporalQ>) -> Option<Bucket> {
-    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    let at = |s: &str| antares_model::datetime::parse(s);
     let (&(first, _), &(last_at, _)) = (times.first()?, times.last()?);
     let last = last_at
-        .checked_add_signed(chrono::Duration::seconds(1))
+        .checked_add(time::Duration::seconds(1))
         .unwrap_or(last_at);
-    Some(match tq {
-        Some(q) if q.timerel == "before" => (first, at(&q.time_at).unwrap_or(last)),
-        Some(q) if q.timerel == "between" => (
+    Some(match tq.map(|q| (q.timerel, q)) {
+        Some((crate::temporalq::Timerel::Before, q)) => (first, at(&q.time_at).unwrap_or(last)),
+        Some((crate::temporalq::Timerel::Between, q)) => (
             at(&q.time_at).unwrap_or(first),
             q.end_time_at.as_deref().and_then(at).unwrap_or(last),
         ),
-        Some(q) if q.timerel == "after" => (at(&q.time_at).unwrap_or(first), last),
-        _ => (first, last),
+        Some((crate::temporalq::Timerel::After, q)) => (at(&q.time_at).unwrap_or(first), last),
+        Some((crate::temporalq::Timerel::Any, _)) | None => (first, last),
     })
 }
 
@@ -306,38 +307,40 @@ fn whole_range(times: &Rows<'_>, tq: Option<&TemporalQ>) -> Option<Bucket> {
 /// an offset no representable date can hold puts the instant in one final
 /// open-ended bucket instead of panicking.
 fn seconds_bucket(anchor: Moment, sc: i64, t: Moment) -> Bucket {
-    let idx = t.signed_duration_since(anchor).num_seconds().div_euclid(sc);
+    let idx = t.since(anchor).whole_seconds().div_euclid(sc);
     let bucket = idx
         .checked_mul(sc)
-        .and_then(chrono::Duration::try_seconds)
-        .and_then(|off| anchor.checked_add_signed(off))
-        .and_then(|start| {
-            chrono::Duration::try_seconds(sc)
-                .and_then(|w| start.checked_add_signed(w))
-                .map(|end| (start, end))
-        });
+        .and_then(|off| anchor.checked_add(time::Duration::seconds(off)))
+        .and_then(|start| Some((start, start.checked_add(time::Duration::seconds(sc))?)));
     match bucket {
         Some(b) => b,
-        None => (anchor, chrono::DateTime::<chrono::Utc>::MAX_UTC.into()),
+        None => (anchor, antares_model::datetime::MAX),
     }
+}
+
+/// `t` moved by `n` months, on the last day of a month too short for its day.
+fn add_months(t: Moment, n: i64) -> Option<Moment> {
+    let months = i64::from(t.year())
+        .checked_mul(12)?
+        .checked_add(i64::from(u8::from(t.month())))?
+        .checked_sub(1)?
+        .checked_add(n)?;
+    let year = i32::try_from(months.div_euclid(12)).ok()?;
+    let month = u8::try_from(months.rem_euclid(12).checked_add(1)?).ok()?;
+    let month = time::Month::try_from(month).ok()?;
+    let day = t.day().min(month.length(year));
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    Some(t.replace_date(date))
 }
 
 /// The period of `m` months and `sc` seconds from `anchor` holding `t`.
 fn months_bucket(anchor: Moment, m: u32, sc: i64, t: Moment) -> Bucket {
-    use chrono::Datelike;
     // start of the k-th period, O(1) in k. Negative k are
     // the periods BEFORE the anchor, which is what a
     // `before` query is made of.
     let step = |k: i64| -> Option<Moment> {
-        let n = k.unsigned_abs().checked_mul(u64::from(m))?;
-        let n = chrono::Months::new(u32::try_from(n).ok()?);
-        let base = if k < 0 {
-            anchor.checked_sub_months(n)?
-        } else {
-            anchor.checked_add_months(n)?
-        };
-        let off = chrono::Duration::try_seconds(k.checked_mul(sc)?)?;
-        base.checked_add_signed(off)
+        add_months(anchor, k.checked_mul(i64::from(m))?)?
+            .checked_add(time::Duration::seconds(k.checked_mul(sc)?))
     };
     // The whole-month distance ignores the day and the time
     // of day, and one period is at least one month, so it
@@ -347,8 +350,8 @@ fn months_bucket(anchor: Moment, m: u32, sc: i64, t: Moment) -> Bucket {
     let approx = i64::from(t.year())
         .saturating_sub(i64::from(anchor.year()))
         .saturating_mul(12)
-        .saturating_add(i64::from(t.month()))
-        .saturating_sub(i64::from(anchor.month()))
+        .saturating_add(i64::from(u8::from(t.month())))
+        .saturating_sub(i64::from(u8::from(anchor.month())))
         .div_euclid(i64::from(m));
     let (mut lo, mut hi) = (
         approx.min(0).saturating_sub(1),
@@ -363,14 +366,12 @@ fn months_bucket(anchor: Moment, m: u32, sc: i64, t: Moment) -> Bucket {
         }
     }
     // saturate instead of panic: a huge month period or a
-    // far-future timeAt overflows chrono's range — treat the
+    // far-future timeAt leaves the range of a DateTime — treat the
     // remainder as one open-ended bucket
     match (step(lo), step(hi)) {
         (Some(start), Some(end)) if start <= t => (start, end),
-        (Some(start), None) if start <= t => {
-            (start, chrono::DateTime::<chrono::Utc>::MAX_UTC.into())
-        }
-        _ => (anchor, chrono::DateTime::<chrono::Utc>::MAX_UTC.into()),
+        (Some(start), None) if start <= t => (start, antares_model::datetime::MAX),
+        _ => (anchor, antares_model::datetime::MAX),
     }
 }
 
@@ -386,7 +387,7 @@ fn bucketed<'a>(
     bucket_of: &dyn Fn(Moment) -> Bucket,
 ) -> Option<Vec<(Bucket, Rows<'a>)>> {
     let mut buckets: Vec<(Bucket, Rows)> = Vec::new();
-    let edge = whole.1.min(chrono::Utc::now().fixed_offset());
+    let edge = whole.1.min(time::OffsetDateTime::now_utc());
     let mut refused = false;
     let mut fill = |buckets: &mut Vec<(Bucket, Rows)>, until: Moment| {
         while let Some(end) = buckets.last().map(|((_, end), _)| *end) {
@@ -426,7 +427,12 @@ fn render_buckets(
     window_end: Moment,
     r: &TRepr,
 ) -> Map<String, Value> {
-    let fmt = |d: Moment| d.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let fmt = |d: Moment| {
+        let mut s = d.to_utc_millis();
+        s.truncate("YYYY-MM-DDThh:mm:ss".len());
+        s.push('Z');
+        s
+    };
     // the value the last bucket with a row ended on holds into the next one
     let carried: Vec<Option<&Value>> = buckets
         .iter()
@@ -475,10 +481,10 @@ fn render_buckets(
 /// `None` for a class with no number or a bucket no value held for a moment.
 pub(super) fn time_weighted_avg(
     class: AggrClass,
-    rows: &[(chrono::DateTime<chrono::FixedOffset>, &Value)],
+    rows: &[(time::OffsetDateTime, &Value)],
     before: Option<&Value>,
-    start: chrono::DateTime<chrono::FixedOffset>,
-    end: chrono::DateTime<chrono::FixedOffset>,
+    start: time::OffsetDateTime,
+    end: time::OffsetDateTime,
 ) -> Option<Value> {
     if class == AggrClass::TimeOfDay {
         return None;
@@ -494,7 +500,7 @@ pub(super) fn time_weighted_avg(
         .chain([end]);
     let (mut weighted, mut span) = (0.0, 0.0);
     for ((from, v), to) in held.zip(until) {
-        let secs = to.signed_duration_since(from).num_milliseconds() as f64 / 1000.0;
+        let secs = to.since(from).whole_milliseconds() as f64 / 1000.0;
         if let (Some(x), true) = (numeric_of(class, v), secs > 0.0) {
             weighted += x * secs;
             span += secs;

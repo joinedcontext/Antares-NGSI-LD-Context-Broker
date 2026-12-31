@@ -586,14 +586,14 @@ pub(crate) async fn parse_body_in(
         .map_err(|e| NgsiError::InvalidRequest(format!("request body is not valid JSON: {e}")))?;
     // Every parse_body consumer takes a single JSON object (entities, fragments,
     // subscriptions, …; batch arrays go through parse_batch). A non-object is
-    // valid JSON that is no valid datatype: InvalidRequest as ETSI 001_02_02
-    // asserts, or BadRequestData (8.2.3) under ANTARES_NON_OBJECT_BODY.
+    // valid JSON that is no valid datatype: BadRequestData (TS 104 175 8.2.3,
+    // ETSI 001_02_02), or InvalidRequest under ANTARES_NON_OBJECT_BODY.
     if !value.is_object() {
         let detail = "request body must be a JSON object".to_owned();
-        return Err(if profile.non_object_bad_request_data {
-            NgsiError::BadRequestData(detail)
-        } else {
+        return Err(if profile.non_object_invalid_request {
             NgsiError::InvalidRequest(detail)
+        } else {
+            NgsiError::BadRequestData(detail)
         }
         .into());
     }
@@ -926,16 +926,6 @@ pub(crate) fn problem_value(e: &NgsiError) -> Value {
     })
 }
 
-/// 5.2.12 `jsonldContext`: the @context a Notification of this Subscription
-/// is compacted against, so the member is dereferenced here rather than at
-/// first delivery — a shape that is not a URL or an array of URLs is 400,
-/// one that does not resolve is 504.
-///
-/// Resolution is Tenant-scoped (5.5.10): a Hosted @context belongs to the
-/// Tenant that stored it (5.13.1), and resolving the URL outside that Tenant
-/// would compact every Notification of this Subscription against another
-/// Tenant's term mappings. For any other Tenant the URL is as absent as one
-/// that never existed.
 /// RFC 7230 `field-name`: a `token`, one or more `tchar`.
 pub(crate) fn is_field_name(s: &str) -> bool {
     !s.is_empty()
@@ -997,6 +987,7 @@ pub const QUERY_PARAMS: &[&str] = &[
     "geometryProperty",
     "expandValues",
     "jsonKeys",
+    "langProperties",
     "datasetId",
     "join",
     "joinLevel",
@@ -1007,6 +998,8 @@ pub const QUERY_PARAMS: &[&str] = &[
     "collation",
     "entityMapLifetime",
     "splitEntities",
+    // the EntityMap a page Link reads from (`paging::MAP_REF`)
+    crate::paging::MAP_REF,
     // the broker's keyset cursor behind the next Link (`paging::CURSOR`)
     "cursor",
 ];
@@ -1805,10 +1798,12 @@ mod negotiation {
             .await
             .map(|_| ())
             .expect_err(what);
-            assert!(
-                matches!(err, ApiError::Ngsi(NgsiError::InvalidRequest(_))),
-                "{what} body → {err:?}"
-            );
+            // TS 104 175 8.2.3: JSON that is no object is bad request data
+            let as_documented = match what {
+                "array" | "scalar" => matches!(err, ApiError::Ngsi(NgsiError::BadRequestData(_))),
+                _ => matches!(err, ApiError::Ngsi(NgsiError::InvalidRequest(_))),
+            };
+            assert!(as_documented, "{what} body → {err:?}");
             // the 400 detail may quote the parser, never the broker's insides
             let detail = format!("{err:?}");
             for internal in ["/workspace", ".rs:", "antares_"] {

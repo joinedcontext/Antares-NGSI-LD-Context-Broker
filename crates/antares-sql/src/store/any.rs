@@ -19,6 +19,8 @@ use super::pg::entity::PgEntityStore;
 #[cfg(feature = "postgres")]
 use super::pg::temporal::PgTemporalStore;
 use super::{ChangeHook, Kind, Store};
+#[cfg(feature = "postgres")]
+use antares_store::ChangeVersion;
 
 /// 5.5.6: unexpected failures (database errors, timeouts) surface as
 /// InternalError. The client-visible detail is deliberately generic —
@@ -69,9 +71,7 @@ pub(crate) fn db(e: sqlx::Error) -> NgsiError {
 /// 4.22: the read-boundary "now" — every entity read strips expired docs and
 /// instances against this stamp (UTC Z, millisecond precision, the same form
 /// the broker writes into system timestamps).
-pub(crate) fn now_utc() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
+pub(crate) use antares_store::filter::now_utc;
 
 #[cfg(feature = "postgres")]
 fn doc_kind(kind: Kind) -> Result<DocKind, NgsiError> {
@@ -159,7 +159,13 @@ impl PgBackend {
     /// memory arm records: the hook runs real code over attacker-shaped JSON,
     /// and a panic inside it must unwind one request, not poison this lock
     /// and panic every later entity write until the process restarts.
-    async fn emit(&self, tenant: &TenantId, before: Option<Value>, after: Option<Value>) {
+    async fn emit(
+        &self,
+        tenant: &TenantId,
+        before: Option<Value>,
+        after: Option<Value>,
+        version: ChangeVersion,
+    ) {
         // cloned out of the lock first: a read guard cannot be held across
         // the await the hook now costs.
         let hook = self
@@ -168,8 +174,48 @@ impl PgBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(h) = hook {
-            h(tenant, before, after).await;
+            h(tenant, before, after, version).await;
         }
+    }
+}
+
+/// Instances per Attribute of one temporal document: every array member
+/// whose items are all objects (an Entity's own `type` list is not one).
+fn instance_counts(doc: &Value) -> std::collections::HashMap<String, usize> {
+    doc.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| {
+            let l = v.as_array().filter(|l| l.iter().all(Value::is_object))?;
+            Some((k.clone(), l.len()))
+        })
+        .collect()
+}
+
+/// The memory/file store's history cap ([`Store::max_instances`]): the
+/// write that leaves an Attribute of `after` past `cap` instances, more than
+/// `was` held, is refused. One already past it that the write does not grow
+/// (a lowered cap) still takes corrections and deletions.
+fn past_instance_cap(
+    was: &std::collections::HashMap<String, usize>,
+    after: &Value,
+    cap: usize,
+) -> Result<(), NgsiError> {
+    if cap == 0 {
+        return Ok(());
+    }
+    match instance_counts(after)
+        .into_iter()
+        .find(|(k, n)| *n > cap && *n > was.get(k).copied().unwrap_or(0))
+    {
+        // A cap the client can do something about, refused like the batch
+        // cap (400 BadRequestData): the same request will not fit later
+        // either, until older instances are deleted or reaped.
+        Some((attr, n)) => Err(NgsiError::BadRequestData(format!(
+            "the history of Attribute {attr} would hold {n} instances, more than the \
+             {cap} instances this broker keeps per Attribute; delete older instances first"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -196,6 +242,11 @@ fn row_id(v: &Value) -> &str {
 /// longer hold on a connection.
 #[cfg(feature = "postgres")]
 const SIZE_SCAN_TIMEOUT: &str = "SET LOCAL statement_timeout = '5s'";
+
+/// Create-or-replace rounds a temporal upsert takes before it gives up on a
+/// history that a concurrent writer keeps deleting and recreating.
+#[cfg(feature = "postgres")]
+const UPSERT_ROUNDS: usize = 3;
 
 /// The attribute instances of one tenant, both history tables.
 #[cfg(feature = "postgres")]
@@ -389,22 +440,35 @@ impl AnyStore {
         doc: Value,
     ) -> Result<bool, NgsiError> {
         match self {
-            AnyStore::Mem(s) => Ok(s.create(tenant, kind, id, doc).await),
-            #[cfg(feature = "postgres")]
-            AnyStore::Pg(p) => {
-                let created = match kind {
-                    Kind::Entity => p.entities.create(tenant, id, &doc).await.map_err(db)?,
-                    Kind::Temporal => p.temporal.create(tenant, id, &doc).await.map_err(db)?,
-                    _ => {
-                        let dk = doc_kind(kind)?;
-                        p.docs.create(tenant, dk, id, &doc).await.map_err(db)?
-                    }
-                };
-                if created && kind == Kind::Entity {
-                    p.emit(tenant, None, Some(doc)).await;
+            AnyStore::Mem(s) => {
+                let mut doc = doc;
+                if kind == Kind::Temporal {
+                    past_instance_cap(&Default::default(), &doc, s.max_instances)?;
+                    // PROVENANCE_KEY: the memory store keeps no provenance
+                    antares_store::strip_provenance(&mut doc);
                 }
-                Ok(created)
+                Ok(s.create(tenant, kind, id, doc).await)
             }
+            #[cfg(feature = "postgres")]
+            AnyStore::Pg(p) => match kind {
+                Kind::Entity => {
+                    let created = p
+                        .entities
+                        .create_stamped(tenant, id, &doc)
+                        .await
+                        .map_err(db)?;
+                    let hit = created.is_some();
+                    if let Some(v) = created {
+                        p.emit(tenant, None, Some(doc), v).await;
+                    }
+                    Ok(hit)
+                }
+                Kind::Temporal => p.temporal.create(tenant, id, &doc).await.map_err(db),
+                _ => {
+                    let dk = doc_kind(kind)?;
+                    p.docs.create(tenant, dk, id, &doc).await.map_err(db)
+                }
+            },
         }
     }
 
@@ -425,10 +489,15 @@ impl AnyStore {
             }
             #[cfg(feature = "postgres")]
             AnyStore::Pg(p) => {
-                let flags = p.entities.batch_create(tenant, &items).await.map_err(db)?;
-                for ((_, doc), created) in items.into_iter().zip(&flags) {
-                    if *created {
-                        p.emit(tenant, None, Some(doc)).await;
+                let created = p
+                    .entities
+                    .batch_create_stamped(tenant, &items)
+                    .await
+                    .map_err(db)?;
+                let flags = created.iter().map(Option::is_some).collect();
+                for ((_, doc), created) in items.into_iter().zip(created) {
+                    if let Some(v) = created {
+                        p.emit(tenant, None, Some(doc), v).await;
                     }
                 }
                 Ok(flags)
@@ -454,14 +523,20 @@ impl AnyStore {
             }
             #[cfg(feature = "postgres")]
             AnyStore::Pg(p) => {
-                let deleted = p.entities.batch_delete(tenant, ids).await.map_err(db)?;
-                let mut prev: std::collections::HashMap<String, Value> =
-                    deleted.into_iter().collect();
+                let deleted = p
+                    .entities
+                    .batch_delete_stamped(tenant, ids)
+                    .await
+                    .map_err(db)?;
+                let mut prev: std::collections::HashMap<String, (Value, ChangeVersion)> = deleted
+                    .into_iter()
+                    .map(|(id, before, v)| (id, (before, v)))
+                    .collect();
                 let mut out = Vec::with_capacity(ids.len());
                 for id in ids {
                     match prev.remove(id) {
-                        Some(before) => {
-                            p.emit(tenant, Some(before), None).await;
+                        Some((before, v)) => {
+                            p.emit(tenant, Some(before), None, v).await;
                             out.push(true);
                         }
                         None => out.push(false),
@@ -480,56 +555,50 @@ impl AnyStore {
         doc: Value,
     ) -> Result<bool, NgsiError> {
         match self {
-            AnyStore::Mem(s) => Ok(s.upsert(tenant, kind, id, doc).await),
+            AnyStore::Mem(s) => {
+                let mut doc = doc;
+                if kind == Kind::Temporal {
+                    past_instance_cap(&Default::default(), &doc, s.max_instances)?;
+                    // PROVENANCE_KEY: the memory store keeps no provenance
+                    antares_store::strip_provenance(&mut doc);
+                }
+                Ok(s.upsert(tenant, kind, id, doc).await)
+            }
             #[cfg(feature = "postgres")]
             AnyStore::Pg(p) => match kind {
                 Kind::Entity => {
-                    // replace-or-create without a pre-read: try the replace
-                    // first (captures the true before-image under the row
-                    // lock), fall back to create, and on a lost create race
-                    // replace after all.
-                    let mut prev: Option<Value> = None;
-                    // one shape, two places: a closure cannot hold the await
-                    // and an async closure is not a stable language feature,
-                    // so the replace is written once and expanded twice
-                    macro_rules! replace {
-                        () => {
-                            p.entities
-                                .mutate(tenant, id, |d| {
-                                    prev = Some(d.clone());
-                                    *d = doc.clone();
-                                    Ok::<(), std::convert::Infallible>(())
-                                })
-                                .await
-                                .map_err(db)?
-                                .is_some()
-                        };
-                    }
-                    let mut existed = replace!();
-                    if !existed {
-                        if p.entities.create(tenant, id, &doc).await.map_err(db)? {
-                            existed = false;
-                        } else {
-                            // lost the create race — replace instead
-                            existed = replace!();
-                        }
-                    }
-                    p.emit(tenant, prev, Some(doc)).await;
-                    Ok(existed)
+                    // replace-or-create in one statement under the row lock:
+                    // the before-image and the version are the write's own
+                    let (created, prev, version) = p
+                        .entities
+                        .upsert_replace_stamped(tenant, id, &doc)
+                        .await
+                        .map_err(db)?;
+                    p.emit(tenant, prev, Some(doc), version).await;
+                    Ok(!created)
                 }
+                // create, else replace; a replace that finds the history
+                // deleted since the create lost goes back to the create
                 Kind::Temporal => {
-                    if p.temporal.create(tenant, id, &doc).await.map_err(db)? {
-                        Ok(false)
-                    } else {
-                        p.temporal
+                    for _ in 0..UPSERT_ROUNDS {
+                        if p.temporal.create(tenant, id, &doc).await.map_err(db)? {
+                            return Ok(false);
+                        }
+                        let replaced = p
+                            .temporal
                             .mutate(tenant, id, |d| {
                                 *d = doc.clone();
                                 Ok::<(), std::convert::Infallible>(())
                             })
                             .await
                             .map_err(db)?;
-                        Ok(true)
+                        if replaced.is_some() {
+                            return Ok(true);
+                        }
                     }
+                    Err(NgsiError::InternalError(
+                        "the temporal upsert kept racing a concurrent delete".into(),
+                    ))
                 }
                 _ => {
                     let dk = doc_kind(kind)?;
@@ -601,10 +670,10 @@ impl AnyStore {
                 Kind::Entity => {
                     // the before-image comes from the DELETE's own RETURNING —
                     // same transaction, never a separate racy read
-                    let prev = p.entities.delete(tenant, id).await.map_err(db)?;
+                    let prev = p.entities.delete_stamped(tenant, id).await.map_err(db)?;
                     let hit = prev.is_some();
-                    if hit {
-                        p.emit(tenant, prev, None).await;
+                    if let Some((before, v)) = prev {
+                        p.emit(tenant, Some(before), None, v).await;
                     }
                     Ok(hit)
                 }
@@ -635,10 +704,14 @@ impl AnyStore {
             AnyStore::Pg(p) => {
                 // the before-image comes from the DELETE's own RETURNING —
                 // same transaction, never a separate racy read
-                let prev = p.entities.delete_if(tenant, id, &judge).await.map_err(db)?;
+                let prev = p
+                    .entities
+                    .delete_if_stamped(tenant, id, &judge)
+                    .await
+                    .map_err(db)?;
                 let hit = prev.is_some();
-                if hit {
-                    p.emit(tenant, prev, None).await;
+                if let Some((before, v)) = prev {
+                    p.emit(tenant, Some(before), None, v).await;
                 }
                 Ok(hit)
             }
@@ -697,17 +770,24 @@ impl AnyStore {
                 // Not doc kinds: they live in their own tables, behind their
                 // own readers, and `doc_kind` refuses them.
                 Kind::Entity => {
+                    // 4.22: the statement excludes expired ENTITIES at `now`,
+                    // so no document leaves this page afterwards and its
+                    // length still means what the caller reads it as; expired
+                    // INSTANCES are stripped here at the same instant.
+                    let now = now_utc();
                     let mut rows = p
                         .entities
-                        .list_page(tenant, after, i64::try_from(limit).unwrap_or(i64::MAX))
+                        .list_page(
+                            tenant,
+                            after,
+                            i64::try_from(limit).unwrap_or(i64::MAX),
+                            &now,
+                        )
                         .await
                         .map_err(db)?;
-                    // 4.22: the statement excluded expired ENTITIES, so no
-                    // document leaves this page and its length still means
-                    // what the caller reads it as; expired INSTANCES are
-                    // stripped here, at the read boundary, as everywhere else.
-                    let now = now_utc();
-                    rows.retain_mut(|d| !crate::store::filter::strip_expired(d, &now));
+                    for d in &mut rows {
+                        crate::store::filter::strip_expired_instances(d, &now);
+                    }
                     Ok(rows)
                 }
                 // ponytail: temporal is sliced from the whole list, so a
@@ -757,18 +837,21 @@ impl AnyStore {
                 // Not doc kinds: each reads its own window in SQL, so the
                 // whole-list ceiling never refuses a page.
                 Kind::Entity => {
+                    // 4.22 at one instant, as `list_page` does
+                    let now = now_utc();
                     let (mut rows, total) = p
                         .entities
                         .list_slice(
                             tenant,
                             i64::try_from(offset).unwrap_or(i64::MAX),
                             i64::try_from(limit).unwrap_or(i64::MAX),
+                            &now,
                         )
                         .await
                         .map_err(db)?;
-                    // 4.22 at the read boundary, as `list_page` does
-                    let now = now_utc();
-                    rows.retain_mut(|d| !crate::store::filter::strip_expired(d, &now));
+                    for d in &mut rows {
+                        crate::store::filter::strip_expired_instances(d, &now);
+                    }
                     Ok((rows, usize::try_from(total).unwrap_or(usize::MAX)))
                 }
                 // Temporal is sliced from the whole list, as in
@@ -943,12 +1026,23 @@ impl AnyStore {
     pub async fn query_temporal(
         &self,
         tenant: &TenantId,
-        #[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
         f: &crate::store::filter::TemporalFilter<'_>,
     ) -> Result<crate::store::filter::TemporalOutcome, NgsiError> {
         let mut outcome = match self {
+            // narrowed like the Postgres arm's WHERE (ids, any of the types,
+            // any of the attrs) before a document is cloned
             AnyStore::Mem(s) => crate::store::filter::TemporalOutcome {
-                rows: s.list(tenant, Kind::Temporal),
+                rows: s.list_where(tenant, Kind::Temporal, f.ids, |d| {
+                    let types_ok = f.types.is_none_or(|want| match d.get("type") {
+                        Some(Value::String(t)) => want.contains(t),
+                        Some(Value::Array(a)) => a
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| want.iter().any(|w| w == t)),
+                        _ => false,
+                    });
+                    types_ok && f.attrs.is_none_or(|a| a.iter().any(|k| d.get(k).is_some()))
+                }),
                 paged: false,
                 total: None,
                 aggregated: false,
@@ -987,15 +1081,18 @@ impl AnyStore {
         additions: &Value,
     ) -> Result<(), NgsiError> {
         match self {
+            // The Entity check, the shell and the extension are one hold of
+            // the store lock: a 5.6.6 delete between them would leave history
+            // recreated for an Entity that is gone.
             AnyStore::Mem(s) => {
-                if !s.temporal_only && s.get(tenant, Kind::Entity, id).is_none() {
-                    return Ok(());
-                }
-                if s.get(tenant, Kind::Temporal, id).is_none() {
-                    // loser of a concurrent create race just extends below
-                    let _ = s.create(tenant, Kind::Temporal, id, shell.clone()).await;
-                }
-                s.mutate(tenant, Kind::Temporal, id, |doc| {
+                let cap = s.max_instances;
+                let mut refused = None;
+                s.temporal_extend(tenant, id, !s.temporal_only, shell, |doc| {
+                    let was = if cap > 0 {
+                        instance_counts(doc)
+                    } else {
+                        Default::default()
+                    };
                     let target = doc.as_object_mut().ok_or(())?;
                     // 4.8: the Entity's modifiedAt is its last write, an
                     // Attribute's update included; never moved backwards
@@ -1035,10 +1132,12 @@ impl AnyStore {
                             }
                         }
                     }
-                    Ok::<(), ()>(())
+                    past_instance_cap(&was, doc, cap).map_err(|e| {
+                        refused = Some(e);
+                    })
                 })
                 .await;
-                Ok(())
+                refused.map_or(Ok(()), Err)
             }
             #[cfg(feature = "postgres")]
             AnyStore::Pg(p) => p
@@ -1056,6 +1155,17 @@ impl AnyStore {
             AnyStore::Mem(s) => s.temporal_only = true,
             #[cfg(feature = "postgres")]
             AnyStore::Pg(p) => p.temporal.temporal_only = true,
+        }
+        self
+    }
+
+    /// Cap the instances one Attribute's history may hold in the memory/file
+    /// store (`0` = none); the Postgres arm keeps history in rows and has no
+    /// such document to bound.
+    #[cfg_attr(not(feature = "postgres"), allow(irrefutable_let_patterns))]
+    pub fn max_instances(mut self, cap: usize) -> Self {
+        if let AnyStore::Mem(s) = &mut self {
+            s.max_instances = cap;
         }
         self
     }
@@ -1092,6 +1202,29 @@ impl AnyStore {
         f: impl FnOnce(&mut Value) -> Result<T, E>,
     ) -> Result<Option<Result<T, E>>, NgsiError> {
         match self {
+            AnyStore::Mem(s) if kind == Kind::Temporal && s.max_instances > 0 => {
+                // The cap's refusal is no error of the closure: it aborts the
+                // write the same way and comes back as the store's own.
+                enum Refused<E> {
+                    Closure(E),
+                    Cap(NgsiError),
+                }
+                let cap = s.max_instances;
+                let r = s
+                    .mutate(tenant, kind, id, |doc| {
+                        let was = instance_counts(doc);
+                        let t = f(doc).map_err(Refused::Closure)?;
+                        past_instance_cap(&was, doc, cap).map_err(Refused::Cap)?;
+                        Ok(t)
+                    })
+                    .await;
+                match r {
+                    None => Ok(None),
+                    Some(Ok(t)) => Ok(Some(Ok(t))),
+                    Some(Err(Refused::Closure(e))) => Ok(Some(Err(e))),
+                    Some(Err(Refused::Cap(e))) => Err(e),
+                }
+            }
             AnyStore::Mem(s) => Ok(s.mutate(tenant, kind, id, f).await),
             #[cfg(feature = "postgres")]
             AnyStore::Pg(p) => match kind {
@@ -1104,7 +1237,7 @@ impl AnyStore {
                     let mut after: Option<Value> = None;
                     let r = p
                         .entities
-                        .mutate(tenant, id, |d| {
+                        .mutate_stamped(tenant, id, |d| {
                             before = Some(d.clone());
                             let r = f(d);
                             if r.is_ok() {
@@ -1114,9 +1247,14 @@ impl AnyStore {
                         })
                         .await
                         .map_err(db)?;
-                    if let (Some(Ok(_)), Some(a)) = (&r, after) {
+                    let (r, version) = match r {
+                        Some(Ok((t, v))) => (Some(Ok(t)), Some(v)),
+                        Some(Err(e)) => (Some(Err(e)), None),
+                        None => (None, None),
+                    };
+                    if let (Some(v), Some(a)) = (version, after) {
                         if before.as_ref() != Some(&a) {
-                            p.emit(tenant, before, Some(a)).await;
+                            p.emit(tenant, before, Some(a), v).await;
                         }
                     }
                     Ok(r)
@@ -1164,13 +1302,19 @@ impl AnyStore {
             AnyStore::Pg(p) => {
                 let out = p
                     .entities
-                    .batch_upsert_replace(tenant, &items)
+                    .batch_upsert_replace_stamped(tenant, &items)
                     .await
                     .map_err(db)?;
-                for ((_, doc), (_, prev)) in items.iter().zip(&out) {
-                    p.emit(tenant, prev.clone(), Some(doc.clone())).await;
+                for ((_, doc), (_, prev, v)) in items.iter().zip(&out) {
+                    p.emit(
+                        tenant,
+                        prev.clone(),
+                        Some(doc.clone()),
+                        v.clone().unwrap_or_default(),
+                    )
+                    .await;
                 }
-                Ok(out.into_iter().map(|(created, _)| created).collect())
+                Ok(out.into_iter().map(|(created, _, _)| created).collect())
             }
         }
     }
@@ -1195,21 +1339,22 @@ impl AnyStore {
             #[cfg(feature = "postgres")]
             AnyStore::Pg(p) => {
                 // hook images captured inside the lock, same as single mutate
-                let mut images: Vec<(Value, Value)> = Vec::new();
-                let r = p
+                let mut images: Vec<(String, Value, Value)> = Vec::new();
+                let (r, versions) = p
                     .entities
-                    .batch_mutate(tenant, ids, |id, d| {
+                    .batch_mutate_stamped(tenant, ids, |id, d| {
                         let before = d.clone();
                         let r = f(id, d);
                         if r.is_ok() && *d != before {
-                            images.push((before, d.clone()));
+                            images.push((id.to_owned(), before, d.clone()));
                         }
                         r
                     })
                     .await
                     .map_err(db)?;
-                for (before, after) in images {
-                    p.emit(tenant, Some(before), Some(after)).await;
+                for (id, before, after) in images {
+                    let v = versions.get(&id).cloned().unwrap_or_default();
+                    p.emit(tenant, Some(before), Some(after), v).await;
                 }
                 Ok(r)
             }
@@ -2031,28 +2176,23 @@ impl antares_store::TemporalDriver for AnyStore {
     ) -> Result<u64, NgsiError> {
         match self {
             AnyStore::Mem(_) => {
-                let instant = |t: &str| {
-                    chrono::DateTime::parse_from_rfc3339(
-                        &antares_store::filter::canonical_datetime(t),
-                    )
-                    .ok()
-                };
+                let instant = antares_store::filter::instant;
                 // an instance goes when it was observed at or before the cut;
                 // a cut that is no DateTime erases nothing
                 let cut = before.map(instant);
+                // the instant an instance is keyed by: its observedAt, else
+                // the stamps the Postgres arm's observed_at falls back to
                 let goes = |i: &Value| match cut {
                     None => true,
                     Some(cut) => {
-                        let at = i
-                            .get("observedAt")
-                            .and_then(Value::as_str)
-                            .and_then(instant);
+                        let at = super::mem::instance_instant(i).and_then(instant);
                         cut.zip(at).is_some_and(|(cut, at)| at <= cut)
                     }
                 };
                 let erased = AnyStore::mutate(self, tenant, Kind::Temporal, entity_id, |doc| {
                     let o = doc.as_object_mut().ok_or(())?;
                     let mut n = 0u64;
+                    let mut emptied_attrs = Vec::new();
                     for (k, v) in o.iter_mut() {
                         let named = attrs.is_none_or(|a| a.contains(k));
                         let Some(list) = v.as_array_mut().filter(|_| named) else {
@@ -2065,6 +2205,14 @@ impl antares_store::TemporalDriver for AnyStore {
                         list.retain(|i| !goes(i));
                         let gone = was.saturating_sub(list.len());
                         n = n.saturating_add(u64::try_from(gone).unwrap_or(u64::MAX));
+                        if gone > 0 && list.is_empty() {
+                            emptied_attrs.push(k.clone());
+                        }
+                    }
+                    // an Attribute with no instance left is gone, as it is
+                    // from the Postgres arm, whose Attributes are its rows
+                    for k in emptied_attrs {
+                        o.remove(&k);
                     }
                     let emptied = o
                         .values()
@@ -2082,9 +2230,18 @@ impl antares_store::TemporalDriver for AnyStore {
                 Ok(n)
             }
             #[cfg(feature = "postgres")]
+            // 4.6.3: a comma seconds-fraction is legal and `::timestamptz`
+            // refuses it
             AnyStore::Pg(p) => p
                 .temporal
-                .erase(tenant, entity_id, attrs, before)
+                .erase(
+                    tenant,
+                    entity_id,
+                    attrs,
+                    before
+                        .map(antares_store::filter::canonical_datetime)
+                        .as_deref(),
+                )
                 .await
                 .map_err(db),
         }
@@ -2355,5 +2512,135 @@ mod temporal_only_tests {
             .await
             .expect("recorded");
         assert_eq!(doc["speed"][0]["value"], 1);
+    }
+}
+
+#[cfg(test)]
+mod instance_cap_tests {
+    use super::*;
+    use antares_model::TenantId;
+    use antares_store::TemporalDriverExt;
+
+    fn t() -> TenantId {
+        TenantId::new("capped").expect("tenant")
+    }
+
+    fn inst(i: usize) -> Value {
+        serde_json::json!({"instanceId": format!("urn:i:{i}"), "type": "Property", "value": i,
+                           "observedAt": format!("2026-01-01T00:00:{:02}Z", i % 60)})
+    }
+
+    async fn append(store: &AnyStore, i: usize) -> Result<(), NgsiError> {
+        let shell = serde_json::json!({"id": "urn:a", "type": ["T"]});
+        let adds = serde_json::json!({"speed": [inst(i)]});
+        store.temporal_append(&t(), "urn:a", &shell, &adds).await
+    }
+
+    async fn speed(store: &AnyStore) -> usize {
+        store
+            .get(&t(), Kind::Temporal, "urn:a")
+            .await
+            .expect("get")
+            .and_then(|d| d["speed"].as_array().map(Vec::len))
+            .unwrap_or(0)
+    }
+
+    /// One Attribute's history in the memory/file store is bounded: the
+    /// append past the cap is refused with an error that says why, and
+    /// nothing of it is written. The auto-recording of Entity writes
+    /// takes this path.
+    #[tokio::test]
+    async fn an_append_past_the_instance_cap_is_refused_and_writes_nothing() {
+        let store = AnyStore::Mem(Store::default())
+            .temporal_only()
+            .max_instances(3);
+        for i in 0..3 {
+            append(&store, i).await.expect("under the cap");
+        }
+        assert_eq!(speed(&store).await, 3);
+        let refused = append(&store, 3).await;
+        assert!(
+            matches!(&refused, Err(NgsiError::BadRequestData(m)) if m.contains("3 instances")),
+            "{refused:?}"
+        );
+        assert_eq!(speed(&store).await, 3, "the refused append wrote");
+        // a correction of a held instance adds none and still lands
+        append(&store, 2)
+            .await
+            .expect("same instanceId, same count");
+        // no cap, no refusal
+        let open = AnyStore::Mem(Store::default()).temporal_only();
+        for i in 0..5 {
+            append(&open, i).await.expect("uncapped");
+        }
+        assert_eq!(speed(&open).await, 5);
+    }
+
+    /// A first append past the cap is refused before anything is stored:
+    /// no attribute-less Temporal Entity is left behind it.
+    #[tokio::test]
+    async fn a_refused_first_append_leaves_no_empty_temporal_shell() {
+        let store = AnyStore::Mem(Store::default())
+            .temporal_only()
+            .max_instances(2);
+        let shell = serde_json::json!({"id": "urn:a", "type": ["T"]});
+        let adds = serde_json::json!({"speed": [inst(0), inst(1), inst(2)]});
+        assert!(store
+            .temporal_append(&t(), "urn:a", &shell, &adds)
+            .await
+            .is_err());
+        assert!(store
+            .get(&t(), Kind::Temporal, "urn:a")
+            .await
+            .expect("get")
+            .is_none());
+    }
+
+    /// The temporal API's own writes (5.6.11 create, 5.6.12 add) go through
+    /// create and mutate: the same cap, the same refusal.
+    #[tokio::test]
+    async fn the_temporal_api_writes_hit_the_same_cap() {
+        use antares_store::TemporalDriver;
+        let store = AnyStore::Mem(Store::default())
+            .temporal_only()
+            .max_instances(3);
+        let doc = |n: usize| {
+            serde_json::json!({"id": "urn:a", "type": ["T"],
+                                               "speed": (0..n).map(inst).collect::<Vec<_>>()})
+        };
+        let refused = TemporalDriver::create(&store, &t(), "urn:a", doc(4)).await;
+        assert!(
+            matches!(refused, Err(NgsiError::BadRequestData(_))),
+            "{refused:?}"
+        );
+        assert_eq!(speed(&store).await, 0, "the refused create wrote");
+        assert!(TemporalDriver::create(&store, &t(), "urn:a", doc(3))
+            .await
+            .expect("create at the cap"));
+        let grow = TemporalDriverExt::mutate(&store, &t(), "urn:a", |d| {
+            if let Some(a) = d["speed"].as_array_mut() {
+                a.push(inst(9));
+            }
+            Ok::<(), ()>(())
+        })
+        .await;
+        assert!(
+            matches!(grow, Err(NgsiError::BadRequestData(_))),
+            "{grow:?}"
+        );
+        assert_eq!(speed(&store).await, 3, "the refused add wrote");
+        // the closure's own refusal still reaches its caller as its own
+        let own = TemporalDriverExt::mutate(&store, &t(), "urn:a", |_| Err::<(), _>("mine")).await;
+        assert!(matches!(own, Ok(Some(Err("mine")))), "{own:?}");
+        // deleting instances of a full history is never refused
+        let shrink = TemporalDriverExt::mutate(&store, &t(), "urn:a", |d| {
+            if let Some(a) = d["speed"].as_array_mut() {
+                a.pop();
+            }
+            Ok::<(), ()>(())
+        })
+        .await;
+        assert!(matches!(shrink, Ok(Some(Ok(())))), "{shrink:?}");
+        assert_eq!(speed(&store).await, 2);
     }
 }

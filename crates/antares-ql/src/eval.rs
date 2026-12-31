@@ -3,7 +3,7 @@
 //! evaluator the query path and the subscription matcher share, so the two
 //! cannot disagree; a gateway evaluating the same `q` gets the same answer.
 
-use crate::{CmpOp, QNode, QPath, QValue};
+use crate::{BracketReads, CmpOp, QNode, QPath, QValue};
 use antares_jsonld::Context;
 use serde_json::Value;
 use std::cell::Cell;
@@ -67,7 +67,13 @@ fn eval_node(
             };
             resolve_qpath(entity, path, ctx, lookup, budget)
                 .iter()
-                .any(|(kind, v)| kind_allows(*kind, *op) && compare(v, *op, value, re.as_deref()))
+                .any(|(kind, v)| {
+                    // a `valueType` is stored as the IRI its term expands to,
+                    // so the term asked for is expanded the same way
+                    let term = (*kind == TargetKind::Term).then(|| expand_val(value.clone(), ctx));
+                    let want = term.as_ref().unwrap_or(value);
+                    kind_allows(*kind, *op) && compare(v, *op, want, re.as_deref())
+                })
         }
     }
 }
@@ -82,15 +88,6 @@ pub fn apply_expand_values(node: QNode, expand_values: Option<&str>, ctx: &Conte
         return node;
     };
     let names: Vec<&str> = list.split(',').map(str::trim).collect();
-    fn expand_val(v: QValue, ctx: &Context) -> QValue {
-        match v {
-            QValue::Str(s) => QValue::Str(ctx.expand_key(&s)),
-            QValue::List(items) => {
-                QValue::List(items.into_iter().map(|i| expand_val(i, ctx)).collect())
-            }
-            other => other,
-        }
-    }
     fn walk(node: QNode, names: &[&str], ctx: &Context) -> QNode {
         match node {
             QNode::And(items) => {
@@ -138,6 +135,63 @@ pub fn expansion_list(expand_values: Option<&str>, json_keys: Option<&str>) -> O
     (!kept.is_empty()).then(|| kept.join(","))
 }
 
+/// The lists a Query carries beside `q`, applied. TS 104 175 7.2.3.2 defines
+/// the first two; `langProperties` comes from the ETSI suite (019_26).
+/// `expandValues` less `jsonKeys` coerces the values compared against
+/// ([`expansion_list`]), and `jsonKeys` and `langProperties` say what a
+/// trailing bracket addresses. An absent list restricts nothing.
+pub fn apply_value_lists(
+    node: QNode,
+    expand_values: Option<&str>,
+    json_keys: Option<&str>,
+    lang_properties: Option<&str>,
+    ctx: &Context,
+) -> QNode {
+    fn walk(node: &mut QNode, json: Option<&[&str]>, lang: &[&str]) {
+        match node {
+            QNode::And(items) | QNode::Or(items) => {
+                items.iter_mut().for_each(|n| walk(n, json, lang));
+            }
+            QNode::Cmp { path, .. } | QNode::Exists { path, .. } => {
+                let named = |list: &[&str]| path.path.iter().any(|p| list.contains(&p.as_str()));
+                path.bracket_reads = if named(lang) {
+                    BracketReads::Language
+                } else if json.is_some_and(|j| !named(j)) {
+                    BracketReads::NotJson
+                } else {
+                    BracketReads::Any
+                };
+            }
+        }
+    }
+    let names =
+        |list: &'_ str| -> Vec<String> { list.split(',').map(|n| n.trim().to_owned()).collect() };
+    let mut node = apply_expand_values(
+        node,
+        expansion_list(expand_values, json_keys).as_deref(),
+        ctx,
+    );
+    let json = json_keys.map(names);
+    let lang = lang_properties.map(names).unwrap_or_default();
+    let json: Option<Vec<&str>> = json
+        .as_ref()
+        .map(|j| j.iter().map(String::as_str).collect());
+    let lang: Vec<&str> = lang.iter().map(String::as_str).collect();
+    walk(&mut node, json.as_deref(), &lang);
+    node
+}
+
+/// A Query Term value with each string expanded as a JSON-LD term.
+fn expand_val(v: QValue, ctx: &Context) -> QValue {
+    match v {
+        QValue::Str(s) => QValue::Str(ctx.expand_key(&s)),
+        QValue::List(items) => {
+            QValue::List(items.into_iter().map(|i| expand_val(i, ctx)).collect())
+        }
+        other => other,
+    }
+}
+
 /// Which value-defining member the target element carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
@@ -148,6 +202,18 @@ enum TargetKind {
     Json,
     ValueList,
     ObjectList,
+    /// `valueType`, a vocabulary term.
+    Term,
+}
+
+impl BracketReads {
+    fn admits(self, kind: TargetKind) -> bool {
+        match self {
+            BracketReads::Any => true,
+            BracketReads::NotJson => kind != TargetKind::Json,
+            BracketReads::Language => kind == TargetKind::LanguageMap,
+        }
+    }
 }
 
 fn kind_allows(kind: TargetKind, op: CmpOp) -> bool {
@@ -194,6 +260,7 @@ fn resolve_qpath(
         links: qp.links.get(1..).unwrap_or_default().to_vec(),
         path: qp.path.clone(),
         bracket: qp.bracket.clone(),
+        bracket_reads: qp.bracket_reads,
     };
     let mut out = Vec::new();
     for uri in uris {
@@ -237,6 +304,7 @@ fn resolve_targets(entity: &Value, qp: &QPath, ctx: &Context) -> Vec<(TargetKind
             inst,
             qp.path.get(1..).unwrap_or_default(),
             qp.bracket.as_deref(),
+            qp.bracket_reads,
             ctx,
             &mut out,
         );
@@ -248,33 +316,43 @@ fn collect(
     inst: &Value,
     rest: &[String],
     bracket: Option<&[String]>,
+    reads: BracketReads,
     ctx: &Context,
     out: &mut Vec<(TargetKind, Value)>,
 ) {
     let Some((seg, tail)) = rest.split_first() else {
-        terminal(inst, bracket, ctx, out);
+        terminal(inst, bracket, reads, ctx, out);
         return;
     };
     // 1. sub-attribute step (expanded key)
     let iri = ctx.expand_key(seg);
     // 0. a core member of the instance, kept under its own name by
-    // expansion: `temperature.observedAt>=...` (4.9 EXAMPLE 8) and
-    // `unitCode`, each a plain value and the last segment
+    // expansion: `temperature.observedAt>=...` (4.9 EXAMPLE 8), `unitCode`
+    // and `valueType`, each a plain value and the last segment
     if tail.is_empty() && bracket.is_none() {
+        // The core @context maps `valueType` to another IRI (or, before
+        // V1.9, to none); the member is still the instance's own unless a
+        // sub-Attribute took the name.
         let core = iri
             .strip_prefix("https://uri.etsi.org/ngsi-ld/")
-            .filter(|name| matches!(*name, "observedAt" | "unitCode"));
-        if let Some(v) = core
-            .and_then(|name| inst.get(name))
-            .filter(|v| v.is_string())
+            .filter(|name| inst.get(*name).is_some())
+            .or_else(|| inst.get(&iri).is_none().then_some(seg.as_str()))
+            .filter(|name| matches!(*name, "observedAt" | "unitCode" | "valueType"));
+        if let Some((name, v)) = core
+            .and_then(|name| Some((name, inst.get(name)?)))
+            .filter(|(_, v)| v.is_string())
         {
-            push_target(TargetKind::Value, v, out);
+            match name {
+                // a LanguageProperty keeps the bare term `langString`
+                "valueType" => out.push((TargetKind::Term, expand_vocab(v, ctx))),
+                _ => push_target(TargetKind::Value, v, out),
+            }
             return;
         }
     }
     if let Some(subs) = inst.get(&iri).and_then(Value::as_array) {
         for s in subs {
-            collect(s, tail, bracket, ctx, out);
+            collect(s, tail, bracket, reads, ctx, out);
         }
         return;
     }
@@ -285,7 +363,7 @@ fn collect(
             match bracket {
                 None => push_target(kind, nested, out),
                 Some(b) => {
-                    if let Some(deeper) = navigate(nested, b) {
+                    if let Some(deeper) = navigate(nested, b).filter(|_| reads.admits(kind)) {
                         push_target(kind, deeper, out);
                     }
                 }
@@ -301,18 +379,26 @@ fn collect(
 fn terminal(
     inst: &Value,
     bracket: Option<&[String]>,
+    reads: BracketReads,
     ctx: &Context,
     out: &mut Vec<(TargetKind, Value)>,
 ) {
     let Some((kind, v)) = comparable_value(inst) else {
         return;
     };
+    if bracket.is_some() && !reads.admits(kind) {
+        return;
+    }
     match (bracket, kind) {
         (None, TargetKind::Vocab) => {
             // 4.9: "If the target element is a VocabProperty, the target
             // value shall be expanded according to the @context."
             out.push((kind, expand_vocab(v, ctx)));
         }
+        // 4.9: with no target language "the target value is defined as a
+        // value from any of the key-value pairs held within the languageMap"
+        // — the bare name reads as `[*]`, never as the map object
+        (None, TargetKind::LanguageMap) => terminal(inst, Some(&["*".to_owned()]), reads, ctx, out),
         (None, _) => push_target(kind, v, out),
         (Some(b), TargetKind::LanguageMap) => {
             let Some(map) = v.as_object() else { return };
@@ -417,20 +503,26 @@ fn push_target(kind: TargetKind, v: &Value, out: &mut Vec<(TargetKind, Value)>) 
 
 fn comparable_value(inst: &Value) -> Option<(TargetKind, &Value)> {
     let obj = inst.as_object()?;
-    for (k, kind) in [
-        ("value", TargetKind::Value),
-        ("object", TargetKind::Object),
-        ("languageMap", TargetKind::LanguageMap),
-        ("vocab", TargetKind::Vocab),
-        ("json", TargetKind::Json),
-        ("valueList", TargetKind::ValueList),
-        ("objectList", TargetKind::ObjectList),
-    ] {
-        if let Some(v) = obj.get(k) {
-            return Some((kind, v));
-        }
-    }
-    None
+    antares_jsonld::VALUE_MEMBERS.iter().find_map(|(k, _)| {
+        let v = obj.get(*k)?;
+        Some((target_kind(k)?, v))
+    })
+}
+
+/// What a value-defining member holds; `None` for a member this evaluator
+/// has no comparison for (`value_members_all_have_a_target_kind` keeps
+/// that empty).
+fn target_kind(member: &str) -> Option<TargetKind> {
+    Some(match member {
+        "value" => TargetKind::Value,
+        "object" => TargetKind::Object,
+        "languageMap" => TargetKind::LanguageMap,
+        "vocab" => TargetKind::Vocab,
+        "json" => TargetKind::Json,
+        "valueList" => TargetKind::ValueList,
+        "objectList" => TargetKind::ObjectList,
+        _ => return None,
+    })
 }
 
 /// Do target and Query Term value share a datatype? 4.9 hangs two opposite
@@ -515,10 +607,10 @@ fn compare(target: &Value, op: CmpOp, want: &QValue, re: Option<&regex::Regex>) 
             // 4.9 p.92: "When comparing dates or times, the order relation
             // considered shall be a temporal one" (EXAMPLE 8 of the clause is
             // exactly this: `?q=temperature.observedAt>=2017-12-24T12:00:00Z`).
-            // Equality stays a string comparison: `==` also lowers to a
-            // jsonpath string compare in `ngsild_ql::sql`, and widening it
-            // here alone would make the memory and Postgres arms disagree.
-            if matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le) {
+            // Two spellings of one instant are equal too, which a jsonpath
+            // string compare cannot say, so `ngsild_ql::sql` leaves a
+            // DateTime literal to this function.
+            if !matches!(op, CmpOp::Pattern | CmpOp::NotPattern) {
                 if let (Some(tk), Some(sk)) = (temporal_key(t), temporal_key(s)) {
                     // equal length is equal base shape — a Time and a
                     // DateTime are not two points on one axis
@@ -527,6 +619,8 @@ fn compare(target: &Value, op: CmpOp, want: &QValue, re: Option<&regex::Regex>) 
                             CmpOp::Gt => tk > sk,
                             CmpOp::Ge => tk >= sk,
                             CmpOp::Lt => tk < sk,
+                            CmpOp::Eq => tk == sk,
+                            CmpOp::Ne => tk != sk,
                             _ => tk <= sk,
                         };
                     }
@@ -561,7 +655,7 @@ fn compare(target: &Value, op: CmpOp, want: &QValue, re: Option<&regex::Regex>) 
 /// as a string. `antares_model::dt_key` is the same rule for the DateTime
 /// shape alone, and returns its input unchanged rather than `None`, which is
 /// why the two are not one function.
-fn temporal_key(s: &str) -> Option<String> {
+pub(crate) fn temporal_key(s: &str) -> Option<String> {
     let body = s.strip_suffix('Z')?;
     let (base, frac) = body.split_once(['.', ',']).unwrap_or((body, ""));
     // hh:mm:ss (Time) or YYYY-MM-DDThh:mm:ss (DateTime). What counts as a
@@ -626,6 +720,17 @@ mod clause_4_9_extensions {
     use antares_jsonld::Context;
     use serde_json::json;
 
+    /// Every value-defining member antares-jsonld lists is one this
+    /// evaluator can compare: a new attribute type added there and not here
+    /// fails this, not a query that silently matches nothing.
+    #[test]
+    fn value_members_all_have_a_target_kind() {
+        for (m, _) in antares_jsonld::VALUE_MEMBERS {
+            assert!(target_kind(m).is_some(), "{m} has no target kind");
+        }
+        assert!(target_kind("unitCode").is_none());
+    }
+
     fn ctx() -> std::sync::Arc<Context> {
         crate::test_core()
     }
@@ -662,6 +767,62 @@ mod clause_4_9_extensions {
             !q(&unit, "temperature.observedAt>=2017-12-24T12:00:00Z"),
             "absent"
         );
+    }
+
+    /// TS 104 175 7.2.3.3: DateTimes compare as instants, `==` and `!=`
+    /// included, whatever their fraction of seconds.
+    #[test]
+    fn datetime_equality_is_temporal() {
+        let e = expand(json!({"id": "urn:x", "type": "T",
+            "t": {"type": "Property", "value": 20, "observedAt": "2020-09-09T16:40:00.000Z"}}));
+        assert!(q(&e, "t.observedAt==2020-09-09T16:40:00Z"));
+        assert!(!q(&e, "t.observedAt!=2020-09-09T16:40:00Z"));
+        assert!(!q(&e, "t.observedAt==2020-09-09T16:40:01Z"));
+    }
+
+    /// `valueType` is a vocabulary term: the short form and the IRI both
+    /// match, and an Attribute without one matches no comparison.
+    #[test]
+    fn value_type_compares_as_a_term() {
+        let e = expand(json!({"id": "urn:x", "type": "T",
+            "a": {"type": "Property", "value": "x", "valueType": "String"},
+            "b": {"type": "Property", "value": "x"}}));
+        assert!(q(&e, "a.valueType"));
+        assert!(q(&e, r#"a.valueType=="String""#));
+        assert!(q(
+            &e,
+            r#"a.valueType=="https://uri.etsi.org/ngsi-ld/default-context/String""#
+        ));
+        assert!(q(&e, r#"a.valueType!="Number""#));
+        let l = expand(json!({"id": "urn:x", "type": "T", "a": {
+            "type": "LanguageProperty", "languageMap": {"fr": "x"}, "valueType": "langString"}}));
+        assert!(q(&l, r#"a.valueType=="langString""#));
+        assert!(q(
+            &l,
+            r#"a.valueType=="http://www.w3.org/1999/02/22-rdf-syntax-ns#langString""#
+        ));
+        assert!(!q(&e, "b.valueType"));
+        assert!(!q(&e, r#"b.valueType!="Number""#));
+    }
+
+    /// `jsonKeys` and `langProperties` say what a bracket addresses.
+    #[test]
+    fn value_lists_narrow_the_bracket() {
+        let e = expand(json!({"id": "urn:x", "type": "T",
+            "j": {"type": "JsonProperty", "json": {"fr": "a"}},
+            "p": {"type": "Property", "value": {"fr": "a"}},
+            "l": {"type": "LanguageProperty", "languageMap": {"fr": "a"}}}));
+        let hit = |query: &str, json: Option<&str>, lang: Option<&str>| {
+            let ast = apply_value_lists(parse_q(query).expect(query), None, json, lang, &ctx());
+            eval_q(&ast, &e, &ctx(), &|_| None)
+        };
+        let j = r#"j[fr]=="a""#;
+        assert!(hit(j, None, None) && hit(j, Some("j"), None));
+        assert!(!hit(j, Some("other"), None));
+        let p = r#"p[fr]=="a""#;
+        assert!(hit(p, Some("other"), None));
+        assert!(!hit(p, None, Some("p")));
+        assert!(hit(r#"l[fr]=="a""#, Some("other"), Some("l")));
     }
 
     /// 4.9 EXAMPLE 9/10/11: trailing [path] navigates the compound value
@@ -744,6 +905,40 @@ mod clause_4_9_extensions {
         assert!(!q(&e, r#"color[en]!="red""#));
         assert!(!q(&e, r#"color[*]!="red""#), "some language holds red");
         assert!(q(&e, r#"color[*]!="blau""#));
+    }
+
+    /// 4.9: "If the target element is a LanguageProperty, and no target
+    /// language is specified, the target value is defined as a value from
+    /// any of the key-value pairs held within the languageMap" — a bare
+    /// name reads like `[*]`, not like the map object.
+    #[test]
+    fn language_property_without_a_filter_compares_any_language_value() {
+        let e = expand(json!({"id": "urn:x", "type": "T",
+            "color": {"type": "LanguageProperty",
+                "languageMap": {"fr": "rouge", "en": "red"}},
+            "names": {"type": "LanguageProperty",
+                "languageMap": {"fr": ["chat", "rouge"], "en": ["red", "cat"]}}}));
+        assert!(q(&e, r#"color=="red""#), "a value of any key-value pair");
+        assert!(q(&e, r#"color=="blau","rouge""#));
+        assert!(!q(&e, r#"color=="blau""#));
+        assert!(!q(&e, r#"color!="red""#), "some language holds red");
+        assert!(q(&e, r#"color!="blau""#));
+        assert!(q(&e, r#"names=="cat""#), "an element of an array value");
+        assert!(!q(&e, r#"names!="chat""#));
+        assert!(q(&e, "color~=ou"));
+        assert!(q(&e, "color"), "existence still holds");
+    }
+
+    /// 4.9 `patternOp RegExp`: an unquoted digit pattern is a regex over the
+    /// String target, not a Number compared to it.
+    #[test]
+    fn an_unquoted_digit_pattern_matches_strings() {
+        let e = expand(json!({"id": "urn:x", "type": "T",
+            "code": {"type": "Property", "value": "A123"}}));
+        assert!(q(&e, "code~=123"));
+        assert!(q(&e, "code~=A..3"));
+        assert!(!q(&e, "code!~=123"));
+        assert!(!q(&e, "code~=124"));
     }
 
     /// 4.9: "If the target element is a VocabProperty, the target value shall
@@ -1728,12 +1923,14 @@ mod edges {
         terminal(
             &json!({"languageMap": "not a map"}),
             Some(&en),
+            BracketReads::Any,
             &ctx,
             &mut out,
         );
         terminal(
             &json!({"languageMap": {"en": "a"}}),
             Some(&["en".to_owned(), "x".to_owned()]),
+            BracketReads::Any,
             &ctx,
             &mut out,
         );
@@ -1741,6 +1938,7 @@ mod edges {
             &json!({"neither": 1}),
             &["street".to_owned()],
             None,
+            BracketReads::Any,
             &ctx,
             &mut out,
         );
@@ -1748,6 +1946,7 @@ mod edges {
             &json!({"value": {"street": 1}}),
             &["street".to_owned()],
             Some(&en),
+            BracketReads::Any,
             &ctx,
             &mut out,
         );
@@ -1756,6 +1955,7 @@ mod edges {
             links: vec![],
             path: vec![],
             bracket: None,
+            bracket_reads: BracketReads::Any,
         };
         assert!(resolve_targets(&json!({}), &bare, &ctx).is_empty());
         assert_eq!(

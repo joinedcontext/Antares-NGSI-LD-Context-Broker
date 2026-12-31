@@ -4,8 +4,10 @@
 
 use crate::context::Context;
 use crate::pinned::{
-    core_context, merge_context_value, pinned, CORE_CONTEXT, MAX_CONTEXT_BYTES, MAX_CONTEXT_URLS,
+    check_depth, check_url_count, core_context, is_pinned, merge_context_value,
+    merge_document_object, pinned, CORE_CONTEXT, MAX_CONTEXT_BYTES,
 };
+use antares_model::datetime::DateTimeExt;
 use antares_model::{NgsiError, TenantId};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -50,12 +52,29 @@ const DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// sanitizer (ANTARES_TEST_SANITIZER, set by the strict workflow):
 /// ThreadSanitizer slows every thread, and hundreds of tests sharing one
 /// runner pushed loopback fetches past their limits. Production is 1.
+/// Read once per process: it is asked on every delivery and every check.
 pub fn slow_factor() -> u64 {
-    if std::env::var_os("ANTARES_TEST_SANITIZER").is_some() {
-        10
-    } else {
-        1
-    }
+    static FACTOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FACTOR.get_or_init(|| {
+        if std::env::var_os("ANTARES_TEST_SANITIZER").is_some() {
+            10
+        } else {
+            1
+        }
+    })
+}
+
+/// `ANTARES_CONTEXT_RESOLVE_TIMEOUT_MS`: a positive integer of
+/// milliseconds, else 30 000. Each fetch already has its own 10 s bound,
+/// but one resolution may make `MAX_CONTEXT_URLS` of them one after the
+/// other, each after waiting for a permit, so without a bound of its own a
+/// client-chosen @context tree holds its request for minutes.
+fn resolve_deadline_from(env: Option<&str>) -> std::time::Duration {
+    let ms = env
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(30_000);
+    std::time::Duration::from_millis(ms.saturating_mul(slow_factor()))
 }
 
 /// Egress policy hook for @context fetches: scheme allowlist is
@@ -175,14 +194,15 @@ impl EgressPolicy {
         }
     }
 
-    /// Read the switch tolerantly: a security control that only understands
-    /// one spelling hands the operator the opposite of the intent when the
-    /// value is `FALSE` or carries stray whitespace.
+    /// Read the switch in the one grammar every `ANTARES_*` switch reads: a
+    /// security control that only understands one spelling hands the
+    /// operator the opposite of the intent when the value is `FALSE`, `off`
+    /// or `no`, or carries stray whitespace. An empty value is the unset
+    /// default.
     fn allow_private_from(v: Option<&str>) -> bool {
-        v.is_none_or(|v| {
-            let v = v.trim();
-            !(v.eq_ignore_ascii_case("false") || v == "0")
-        })
+        // an unknown spelling denies: the broker refuses to start on one, a
+        // library user reading this past that check gets the safe side
+        antares_model::parse_switch("ANTARES_EGRESS_ALLOW_PRIVATE", v, true).unwrap_or(false)
     }
 
     /// The IPv4 destination an IPv6 address stands for. Four spellings
@@ -436,6 +456,9 @@ impl reqwest::dns::Resolve for PolicyResolver {
 pub fn install_crypto_provider() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
+        // rustls deprecates ring for its missing post-quantum key exchange;
+        // the alternative is aws-lc-rs, whose C build stays out of the tree
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -456,6 +479,21 @@ pub fn install_crypto_provider() {}
 /// Read once per builder call — the wiring constructs clients at startup.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn client_builder(policy: EgressPolicy) -> reqwest::ClientBuilder {
+    policed_builder(policy, false)
+}
+
+/// [`client_builder`] for a client that sends POSTs (notifications,
+/// snapshot pushes): it follows only the redirects that keep the method
+/// and the body, 307 and 308. A 301, 302 or 303 would turn the POST into a
+/// body-less GET, whose 2xx says nothing about the payload, so that answer
+/// is handed back to the caller as it is, a non-2xx it books as a failure.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn post_client_builder(policy: EgressPolicy) -> reqwest::ClientBuilder {
+    policed_builder(policy, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn policed_builder(policy: EgressPolicy, keep_method: bool) -> reqwest::ClientBuilder {
     // SSRF: `PolicyResolver` only fires for HOSTNAME targets — reqwest
     // dials IP-LITERAL URLs directly, so a `302 Location: http://169.254.169.254/`
     // would skip the egress check on every hop. The custom redirect policy
@@ -468,6 +506,14 @@ pub fn client_builder(policy: EgressPolicy) -> reqwest::ClientBuilder {
         if attempt.previous().len() > MAX_REDIRECTS {
             // same shape as Policy::limited: a redirect error, is_redirect()==true
             return attempt.error(format!("exceeded {MAX_REDIRECTS} redirects"));
+        }
+        if keep_method
+            && !matches!(
+                attempt.status(),
+                reqwest::StatusCode::TEMPORARY_REDIRECT | reqwest::StatusCode::PERMANENT_REDIRECT
+            )
+        {
+            return attempt.stop();
         }
         // `Url` hands back an IPv6 host bracketed (`[::1]`), which
         // `IpAddr::from_str` rejects — trim as `check_host` does, or every
@@ -490,24 +536,60 @@ pub fn client_builder(policy: EgressPolicy) -> reqwest::ClientBuilder {
         attempt.follow()
     });
     install_crypto_provider();
+    // No proxy from the environment (`HTTP_PROXY`, `HTTPS_PROXY`,
+    // `ALL_PROXY`): a proxy resolves the TARGET name itself, so the
+    // resolver above would only ever judge the proxy's name, and the DNS
+    // pin, the private-range deny and the metadata deny would all be off
+    // the path. A caller that adds `.proxy(..)` on top owns that choice,
+    // and the proxy then has to enforce the same deny.
     let mut b = reqwest::Client::builder()
+        .no_proxy()
         .redirect(redirect)
         .dns_resolver(std::sync::Arc::new(PolicyResolver(policy)));
-    if let Ok(path) = std::env::var("ANTARES_EXTRA_CA_FILE") {
-        match std::fs::read(&path) {
-            Ok(pem) => match reqwest::Certificate::from_pem_bundle(&pem) {
-                Ok(certs) => {
-                    for c in certs {
-                        b = b.add_root_certificate(c);
-                    }
-                }
-                // once at startup; this crate carries no tracing dep
-                Err(e) => eprintln!("ANTARES_EXTRA_CA_FILE {path}: not a PEM bundle ({e})"),
-            },
-            Err(e) => eprintln!("ANTARES_EXTRA_CA_FILE {path}: unreadable ({e})"),
+    match extra_ca_certs(std::env::var("ANTARES_EXTRA_CA_FILE").ok().as_deref()) {
+        Ok(certs) => {
+            for c in certs {
+                b = b.add_root_certificate(c);
+            }
         }
+        // the broker refused this at startup (`check_extra_ca_file`); a
+        // file broken since then is reported, and widens nothing
+        Err(e) => eprintln!("{e}"),
     }
     b
+}
+
+/// The certificates of `ANTARES_EXTRA_CA_FILE` (`path`), none when unset.
+/// An unreadable file, or one holding no PEM certificate, is an error that
+/// names the variable and the path.
+#[cfg(not(target_arch = "wasm32"))]
+fn extra_ca_certs(path: Option<&str>) -> Result<Vec<reqwest::Certificate>, String> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let pem = std::fs::read(path)
+        .map_err(|e| format!("ANTARES_EXTRA_CA_FILE {path}: unreadable ({e})"))?;
+    match reqwest::Certificate::from_pem_bundle(&pem) {
+        Ok(certs) if !certs.is_empty() => Ok(certs),
+        Ok(_) => Err(format!(
+            "ANTARES_EXTRA_CA_FILE {path}: holds no PEM certificate"
+        )),
+        Err(e) => Err(format!(
+            "ANTARES_EXTRA_CA_FILE {path}: not a PEM bundle ({e})"
+        )),
+    }
+}
+
+/// `ANTARES_EXTRA_CA_FILE` read the way every outbound client reads it: the
+/// broker calls this before it starts, so a bundle that cannot widen the
+/// trust store fails the start like every other bad config value instead
+/// of surfacing as failed TLS to every private-CA peer.
+///
+/// # Errors
+/// The file is unreadable or holds no PEM certificate.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_extra_ca_file() -> Result<(), String> {
+    extra_ca_certs(std::env::var("ANTARES_EXTRA_CA_FILE").ok().as_deref()).map(|_| ())
 }
 
 /// wasm32: the browser owns TLS trust, redirects and name resolution —
@@ -517,6 +599,18 @@ pub fn client_builder(policy: EgressPolicy) -> reqwest::ClientBuilder {
 #[cfg(target_arch = "wasm32")]
 pub fn client_builder(_policy: EgressPolicy) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+}
+
+/// wasm32: the browser owns TLS trust; there is no bundle to check.
+#[cfg(target_arch = "wasm32")]
+pub fn check_extra_ca_file() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(missing_docs)] // documented on the native arm above
+pub fn post_client_builder(policy: EgressPolicy) -> reqwest::ClientBuilder {
+    client_builder(policy)
 }
 
 /// Client timeouts are native knobs; the browser's fetch has no
@@ -585,6 +679,24 @@ pub async fn io_deadline<T>(fut: impl std::future::Future<Output = T>, ms: u32) 
     }
 }
 
+/// `fut` bounded by `d` on whichever timer the target has; `None` = the
+/// deadline passed first, and `fut` was dropped.
+#[cfg(not(target_arch = "wasm32"))]
+async fn within<T>(fut: impl std::future::Future<Output = T>, d: std::time::Duration) -> Option<T> {
+    tokio::time::timeout(d, fut).await.ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn within<T>(fut: impl std::future::Future<Output = T>, d: std::time::Duration) -> Option<T> {
+    // the gloo timer is !Send; wrapped like an HTTP interaction so the
+    // handlers that resolve a @context stay Send
+    http_interaction(io_deadline(
+        fut,
+        u32::try_from(d.as_millis()).unwrap_or(u32::MAX),
+    ))
+    .await
+}
+
 /// Ceiling on a header-supplied cache lifetime: one year. The values are
 /// remote input; unclamped, `Instant::now() + duration` overflows (and
 /// panics) on a hostile max-age or Expires.
@@ -617,20 +729,55 @@ fn ttl_from_headers(
         }
     }
     if let Some(exp) = expires {
-        // HTTP-date (RFC 7231); an unparsable or past Expires means "stale".
-        let when = chrono::DateTime::parse_from_rfc2822(exp).ok()?;
-        let delta = when
-            .with_timezone(&chrono::Utc)
-            .signed_duration_since(chrono::Utc::now());
+        // RFC 7234 5.3: "A cache recipient MUST interpret invalid date
+        // formats, especially the value "0", as representing a time in the
+        // past (i.e., already expired)". A past Expires is stale too.
+        let Some(when) = http_date(exp) else {
+            return Some(std::time::Duration::ZERO);
+        };
+        let delta = when.since(time::OffsetDateTime::now_utc());
         return Some(
-            delta
-                .to_std()
+            std::time::Duration::try_from(delta)
                 .unwrap_or(std::time::Duration::ZERO)
                 .min(MAX_CONTEXT_TTL),
         );
     }
     None
 }
+
+/// An HTTP-date (RFC 7231 7.1.1.1): the IMF-fixdate, and the two obsolete
+/// formats a recipient "MUST accept", RFC 850 and asctime, all in GMT.
+fn http_date(v: &str) -> Option<time::OffsetDateTime> {
+    let v = v.trim();
+    let rfc2822 = &time::format_description::well_known::Rfc2822;
+    if let Ok(d) = time::OffsetDateTime::parse(v, rfc2822) {
+        return Some(d);
+    }
+    let parts: Vec<&str> = v
+        .split([' ', ',', '-', ':'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    let (day, month, year, h, m, s) = match *parts.as_slice() {
+        [_, d, mon, y, h, m, s, "GMT"] if y.len() == 2 => {
+            // a two-digit year is one of 1970 to 2069
+            let y = y.parse::<i32>().ok()?;
+            let century = if y < 70 { 2000 } else { 1900 };
+            (d, mon, y.checked_add(century)?, h, m, s)
+        }
+        [_, mon, d, h, m, s, y] => (d, mon, y.parse().ok()?, h, m, s),
+        _ => return None,
+    };
+    let month = MONTHS.iter().position(|n| *n == month)?;
+    let month = u8::try_from(month.checked_add(1)?).ok()?;
+    let month = time::Month::try_from(month).ok()?;
+    let date = time::Date::from_calendar_date(year, month, day.parse().ok()?).ok()?;
+    let at = date.with_hms(h.parse().ok()?, m.parse().ok()?, s.parse().ok()?);
+    Some(at.ok()?.assume_utc())
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// Cap on usage-registry entries (client-supplied URLs); past it, adding a
 /// new URL evicts the least recently used entry.
@@ -762,6 +909,10 @@ pub struct Loader {
     /// fetch, not per resolution) — a burst of exotic-context requests can't
     /// blow the JSON working-set budget.
     resolve_permits: tokio::sync::Semaphore,
+    /// One whole resolution's wall-clock bound: every fetch it makes, the
+    /// waits for their permits and the store hooks they call
+    /// (`ANTARES_CONTEXT_RESOLVE_TIMEOUT_MS`).
+    resolve_deadline: std::sync::RwLock<std::time::Duration>,
     /// Write-through: freshly fetched remote contexts are handed to this
     /// hook (the broker persists them as kind='Cached' rows) so the cache
     /// survives a restart. Set once at wiring; None in tests.
@@ -860,10 +1011,24 @@ impl Loader {
             usage: RwLock::new(HashMap::new()),
             merged_urls: BoundedCache::new(MAX_MERGED_ENTRIES),
             resolve_permits: tokio::sync::Semaphore::new(32),
+            resolve_deadline: std::sync::RwLock::new(resolve_deadline_from(
+                std::env::var("ANTARES_CONTEXT_RESOLVE_TIMEOUT_MS")
+                    .ok()
+                    .as_deref(),
+            )),
             cache_writer: std::sync::RwLock::new(None),
             usage_bump: std::sync::RwLock::new(None),
             local_lookup: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Replace the bound on one whole resolution (see
+    /// `ANTARES_CONTEXT_RESOLVE_TIMEOUT_MS`).
+    pub fn set_resolve_deadline(&self, d: std::time::Duration) {
+        *self
+            .resolve_deadline
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = d;
     }
 
     /// Install the hook that persists a fetched @context (url, document).
@@ -928,7 +1093,7 @@ impl Loader {
     }
 
     fn now() -> String {
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        time::OffsetDateTime::now_utc().to_utc_millis()
     }
 
     /// Bump usage stats (numberOfHits / lastUsage, 5.13.3.5) for one URL —
@@ -1077,7 +1242,28 @@ impl Loader {
         self.resolve_counted(Some(tenant), user, false).await
     }
 
+    /// [`Self::resolve_uncapped`] under the one deadline a resolution has.
+    /// 5.5.6: an @context that cannot be retrieved in time is not available.
     async fn resolve_counted(
+        &self,
+        tenant: Option<&TenantId>,
+        user: &Value,
+        count: bool,
+    ) -> Result<Arc<Context>, NgsiError> {
+        let deadline = *self
+            .resolve_deadline
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match within(self.resolve_uncapped(tenant, user, count), deadline).await {
+            Some(r) => r,
+            None => Err(NgsiError::LdContextNotAvailable(format!(
+                "@context resolution exceeded its {} ms deadline",
+                deadline.as_millis()
+            ))),
+        }
+    }
+
+    async fn resolve_uncapped(
         &self,
         tenant: Option<&TenantId>,
         user: &Value,
@@ -1140,7 +1326,7 @@ impl Loader {
         // reaches this line, so a broken pin is a 500, never a panic.
         let core = pinned(CORE_CONTEXT)
             .ok_or_else(|| NgsiError::InternalError("the core @context is not pinned".into()))?;
-        merge_context_value(&mut ctx, &core);
+        merge_context_value(&mut ctx, &core)?;
         ctx.freeze();
         ctx.source = user.clone();
         let arc = Arc::new(ctx);
@@ -1194,14 +1380,10 @@ impl Loader {
         Box::pin(async move {
             // 5.5.6: an @context that "is invalid" is BadRequestData; 504
             // LdContextNotAvailable is reserved for one that "is not
-            // available". Both caps below are reached from client-supplied
+            // available". Both caps are reached from client-supplied
             // structure alone, so a client must not be able to mint gateway
-            // errors on demand.
-            if depth > 8 {
-                return Err(NgsiError::BadRequestData(
-                    "@context nesting too deep".into(),
-                ));
-            }
+            // errors on demand; they are the ones `resolve_with` applies.
+            check_depth(depth)?;
             match entry {
                 Value::Array(items) => {
                     for item in items {
@@ -1237,12 +1419,7 @@ impl Loader {
                     // resolution has already fetched MAX_CONTEXT_URLS
                     // documents, the next reference fails instead of
                     // extending the crawl. Poisoned lock fails closed.
-                    let fetched_so_far = urls.lock().map(|u| u.len()).unwrap_or(usize::MAX);
-                    if fetched_so_far >= MAX_CONTEXT_URLS {
-                        return Err(NgsiError::BadRequestData(format!(
-                            "@context resolution exceeds {MAX_CONTEXT_URLS} referenced URLs"
-                        )));
-                    }
+                    check_url_count(urls.lock().map(|u| u.len()).unwrap_or(usize::MAX))?;
                     let doc = self.fetch(&resolved, tenant).await?;
                     if let Ok(mut u) = urls.lock() {
                         u.push(resolved.clone());
@@ -1257,14 +1434,9 @@ impl Loader {
                     )
                     .await
                 }
-                // 5.5.7's Scoped Context prohibition binds the user
-                // @context. A document fetched from a pinned core URL is
-                // a Core @context, not client input, so it merges under
-                // the Core rule; everything else is the user's.
-                Value::Object(obj) => match base.as_deref() {
-                    Some(b) if Self::is_pinned_core(b) => ctx.merge_core_object(obj),
-                    _ => ctx.merge_object(obj),
-                },
+                Value::Object(obj) => {
+                    merge_document_object(ctx, obj, base.as_deref().map(String::as_str))
+                }
                 Value::Null => Ok(()),
                 _ => Err(NgsiError::BadRequestData("invalid @context entry".into())),
             }
@@ -1273,7 +1445,7 @@ impl Loader {
 
     /// Is `url` one of the built-in (pinned) core context URLs?
     pub fn is_pinned_core(url: &str) -> bool {
-        pinned(url).is_some()
+        is_pinned(url)
     }
 
     /// Fetch a remote context document, returning its `@context` member.
@@ -1283,7 +1455,7 @@ impl Loader {
     /// merged-context cache.
     async fn fetch(&self, url: &str, tenant: Option<&TenantId>) -> Result<Arc<Value>, NgsiError> {
         if let Some(v) = pinned(url) {
-            return Ok(Arc::new(v));
+            return Ok(v);
         }
         let err = |m: String| NgsiError::LdContextNotAvailable(m);
         let mut stale_value: Option<Arc<Value>> = None;
@@ -1344,7 +1516,7 @@ impl Loader {
         // `acquire` fails only on a closed semaphore, which nothing closes.
         // If that ever changed, proceeding without the permit costs the
         // concurrency bound and not the fetch, so it is not worth a panic.
-        let _permit = self.resolve_permits.acquire().await.ok();
+        let permit = self.resolve_permits.acquire().await.ok();
         // The whole HTTP interaction is one Send unit (http_interaction);
         // only Send data (ttl + bytes) crosses back out.
         let send = || {
@@ -1462,6 +1634,10 @@ impl Loader {
                 owner: None,
             },
         );
+        // The fetch and its parse are done: the permit bounds those, and
+        // holding it across the write-through below would let a slow store
+        // stall every Tenant's cold @context behind it.
+        drop(permit);
         // Write-through: persist what was just fetched.
         let writer = self
             .cache_writer
@@ -1557,6 +1733,29 @@ mod tests {
                 Ok(0) | Err(_) => return,
                 Ok(n) => head.extend_from_slice(&chunk[..n]),
             }
+        }
+    }
+
+    /// RFC 7231 7.1.1.1: "A recipient that parses a timestamp value in an
+    /// HTTP header field MUST accept all three HTTP-date formats."
+    #[test]
+    fn http_date_reads_all_three_formats() {
+        let want = time::OffsetDateTime::from_unix_timestamp(784_111_777).ok();
+        for v in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(super::http_date(v), want, "{v}");
+        }
+        for v in [
+            "0",
+            "-1",
+            "",
+            "Sunday, 31-Feb-94 08:49:37 GMT",
+            "Sun Nov 6 25:49:37 1994",
+        ] {
+            assert_eq!(super::http_date(v), None, "{v:?}");
         }
     }
 
@@ -1817,6 +2016,98 @@ mod tests {
         );
     }
 
+    /// A trust bundle that cannot widen anything is an error naming the
+    /// variable, never a line on stderr the broker boots past.
+    #[test]
+    fn an_unusable_extra_ca_file_is_an_error() {
+        assert!(extra_ca_certs(None).expect("unset").is_empty());
+        let e = extra_ca_certs(Some("/nonexistent/ca.pem")).expect_err("missing");
+        assert!(e.contains("ANTARES_EXTRA_CA_FILE"), "{e}");
+        let dir = std::env::temp_dir().join(format!("antares-extra-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let junk = dir.join("junk.pem");
+        std::fs::write(&junk, "no certificate in here").expect("write");
+        let e = extra_ca_certs(junk.to_str()).expect_err("no PEM");
+        assert!(e.contains("ANTARES_EXTRA_CA_FILE"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A POST that meets a 302 must not be re-sent as a body-less GET and
+    /// reported by its 2xx: the POST client hands the 302 back, while a 307
+    /// (which keeps the method and the body) is still followed. The GET
+    /// client follows both, as an @context fetch needs.
+    #[tokio::test]
+    async fn post_client_follows_only_method_keeping_redirects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = head.lines().next().unwrap_or_default().to_owned();
+                let resp = if line.contains("/found") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}/target\r\nContent-Length: 0\r\n\r\n")
+                } else if line.contains("/temporary") {
+                    format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/target\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    // the target answers 200 to any method, naming it
+                    let method = line.split(' ').next().unwrap_or_default().to_owned();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{method}",
+                        method.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let policy = EgressPolicy {
+            allow_private: true,
+            private_hosts: &[],
+        };
+        let post = post_client_builder(policy)
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("client");
+        let r = post
+            .post(format!("http://{addr}/found"))
+            .body("payload")
+            .send()
+            .await
+            .expect("answer");
+        assert_eq!(
+            r.status().as_u16(),
+            302,
+            "a 302 is handed back, not followed"
+        );
+        let r = post
+            .post(format!("http://{addr}/temporary"))
+            .body("payload")
+            .send()
+            .await
+            .expect("answer");
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(r.text().await.expect("body"), "POST", "307 keeps the POST");
+        // negative: the GET client still follows a 302
+        let get = client_builder(policy)
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("client");
+        let r = get
+            .get(format!("http://{addr}/found"))
+            .send()
+            .await
+            .expect("answer");
+        assert_eq!(r.status().as_u16(), 200, "a GET follows a 302");
+    }
+
     // SSRF: a redirect to a private IP LITERAL is refused per hop even
     // though reqwest's DNS PolicyResolver never sees IP literals. With
     // allow_private=false the redirect target (127.0.0.1) must not be followed.
@@ -1983,6 +2274,23 @@ mod tests {
         );
         let future = ttl_from_headers(None, Some("Fri, 01 Jan 2100 00:00:00 GMT"));
         assert!(future.expect("parsed") > std::time::Duration::from_secs(3600));
+        // RFC 7234 5.3: an invalid Expires, "0" above all, is already expired,
+        // never "no lifetime" (which would cache until evicted).
+        for bad in ["0", "-1", "soon", ""] {
+            assert_eq!(
+                ttl_from_headers(None, Some(bad)),
+                Some(std::time::Duration::ZERO),
+                "Expires: {bad:?} = stale"
+            );
+        }
+        // the obsolete HTTP-date formats a recipient must accept still parse
+        for obsolete in ["Friday, 01-Jan-38 00:00:00 GMT", "Fri Jan  1 00:00:00 2100"] {
+            assert!(
+                ttl_from_headers(None, Some(obsolete)).expect("a lifetime")
+                    > std::time::Duration::from_secs(3600),
+                "{obsolete:?} is a future date"
+            );
+        }
         // Header values are remote input; an unclamped lifetime overflows
         // Instant arithmetic when added to now(). Both paths clamp to a year.
         let year = std::time::Duration::from_secs(31_536_000);
@@ -2384,6 +2692,137 @@ mod tests {
         );
         let n = hits.load(Ordering::SeqCst);
         assert!(n <= 33, "crawl must stop at the cap, made {n} fetches");
+    }
+
+    /// A fetch permit bounds the network fetches in flight, not the store:
+    /// a write-through that does not return (a slow or stalled store) must
+    /// not keep the permit, or 32 of them stall every cold @context of
+    /// every Tenant behind the store instead of behind the network.
+    #[tokio::test]
+    async fn a_slow_write_through_does_not_hold_a_fetch_permit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"@context":{"a":"https://example.org/a"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let loader = Arc::new(Loader::with_policy(EgressPolicy {
+            allow_private: true,
+            private_hosts: &[],
+        }));
+        let stalled = Arc::new(AtomicUsize::new(0));
+        let s = Arc::clone(&stalled);
+        loader.set_cache_writer(Arc::new(move |_, url, _| {
+            let stall = url.contains("/slow/");
+            if stall {
+                s.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+        for i in 0..32 {
+            let l = Arc::clone(&loader);
+            let url = Value::String(format!("http://{addr}/slow/{i}.jsonld"));
+            tokio::spawn(async move { l.resolve(&url).await });
+        }
+        let t0 = Instant::now();
+        while stalled.load(Ordering::SeqCst) < 32 {
+            assert!(
+                t0.elapsed().as_secs() < 10,
+                "the 32 fetches never reached the store"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let fast = Value::String(format!("http://{addr}/fast.jsonld"));
+        let got =
+            tokio::time::timeout(std::time::Duration::from_secs(3), loader.resolve(&fast)).await;
+        assert!(
+            matches!(got, Ok(Ok(_))),
+            "a cold fetch queued behind 32 stalled store writes: {got:?}"
+        );
+    }
+
+    /// One resolution has one deadline. Each fetch is bounded on its own,
+    /// but a client-chosen @context of `MAX_CONTEXT_URLS` references to a
+    /// server that answers each one just inside that bound held the request
+    /// (and a fetch permit, one at a time) for the sum of them all.
+    #[tokio::test]
+    async fn a_whole_resolution_is_bounded_by_one_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    // a tarpit: every answer comes, slowly
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    let body = r#"{"@context":{"a":"https://example.org/a"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let loader = Loader::with_policy(EgressPolicy {
+            allow_private: true,
+            private_hosts: &[],
+        });
+        loader.set_resolve_deadline(std::time::Duration::from_millis(1_500));
+        let tree = Value::Array(
+            (0..8)
+                .map(|i| Value::String(format!("http://{addr}/tarpit/{i}.jsonld")))
+                .collect(),
+        );
+        let t0 = Instant::now();
+        let got = loader.resolve(&tree).await;
+        let took = t0.elapsed();
+        assert!(
+            matches!(got, Err(NgsiError::LdContextNotAvailable(_))),
+            "8 slow references must end in LdContextNotAvailable: {:?}",
+            got.as_ref().err()
+        );
+        assert!(
+            took < std::time::Duration::from_millis(3_000),
+            "the resolution ran {took:?}, past its 1.5 s deadline"
+        );
+        // under the deadline the same server resolves
+        loader.set_resolve_deadline(std::time::Duration::from_secs(10));
+        let one = Value::String(format!("http://{addr}/tarpit/one.jsonld"));
+        assert!(loader.resolve(&one).await.is_ok());
+    }
+
+    #[test]
+    fn the_resolve_deadline_parses_a_positive_millisecond_count() {
+        let f = slow_factor();
+        let ms = |n: u64| std::time::Duration::from_millis(n * f);
+        assert_eq!(resolve_deadline_from(None), ms(30_000));
+        assert_eq!(resolve_deadline_from(Some("2500")), ms(2_500));
+        for bad in ["0", "-1", "abc", ""] {
+            assert_eq!(resolve_deadline_from(Some(bad)), ms(30_000), "{bad:?}");
+        }
     }
 
     /// The usage registry records client-supplied URLs — it must hold a
@@ -2796,7 +3235,9 @@ mod tests {
     /// the operator the opposite of the intent.
     #[test]
     fn egress_switch_ignores_case_and_whitespace() {
-        for v in ["false", "FALSE", "False", " false ", "0", " 0\t"] {
+        for v in [
+            "false", "FALSE", "False", " false ", "0", " 0\t", "off", "OFF", "no", " No ",
+        ] {
             assert!(
                 !EgressPolicy::allow_private_from(Some(v)),
                 "{v:?} must turn the private-egress deny ON"
@@ -2812,6 +3253,12 @@ mod tests {
             EgressPolicy::allow_private_from(None),
             "unset means allowed"
         );
+        for v in ["of", "fasle", "deny"] {
+            assert!(
+                !EgressPolicy::allow_private_from(Some(v)),
+                "{v:?} is no switch value and must not allow private egress"
+            );
+        }
     }
 
     /// The published posture is part of the switch. SECURITY.md told a reader

@@ -349,6 +349,13 @@ IOP_EXT_REG_01_14 Geo-Scoped Registration Gates The Forward
     Check Response Status Code    200    ${near_berlin.status_code}
     Should Contain    ${near_berlin.text}    ${entity_id}-berlin
     Should Not Contain    ${near_berlin.text}    ${entity_id}-paris
+    # the registered area is larger than the polygon asked for, and may hold a match
+    ${within_berlin}=    Query Entities Via Broker    ${b1_url}    type=${etype}
+    ...    georel=within    geometry=Polygon
+    ...    coordinates=[[[13.3,52.4],[13.5,52.4],[13.5,52.6],[13.3,52.6],[13.3,52.4]]]
+    Check Response Status Code    200    ${within_berlin.status_code}
+    Should Contain    ${within_berlin.text}    ${entity_id}-berlin
+    Should Not Contain    ${within_berlin.text}    ${entity_id}-paris
 
 
 *** Keywords ***

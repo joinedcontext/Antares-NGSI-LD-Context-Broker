@@ -2,6 +2,7 @@
 //! HTTP-level request validation: purge, retrieve, query, CSR, type=*, Content-Length and Accept (5.6.21.4, 5.7, 5.9.2.4, 6.3.4).
 
 use super::*;
+use antares_model::datetime::DateTimeExt;
 
 // ---- 5.6.21.4 Purge: the five qualifying conditions -------------------
 
@@ -647,8 +648,8 @@ async fn csr_expires_at_deletes_the_registration() {
     // time is reached" — after expiry the registration is gone from
     // retrieve and query.
     let app = app();
-    let soon = (chrono::Utc::now() + chrono::Duration::milliseconds(1100))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let soon =
+        (time::OffsetDateTime::now_utc() + time::Duration::milliseconds(1100)).to_utc_millis();
     let reg = serde_json::json!({
         "id": "urn:ngsi-ld:ContextSourceRegistration:expiring",
         "type": "ContextSourceRegistration",

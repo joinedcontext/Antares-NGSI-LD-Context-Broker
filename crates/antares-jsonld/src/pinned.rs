@@ -69,7 +69,8 @@ pub fn core_context() -> Context {
     let mut core = Context::default();
     // PINNED holds CORE_CONTEXT and every entry parses: pinned by
     // `every_pinned_context_parses_and_carries_an_at_context`
-    merge_context_value(&mut core, &pinned(CORE_CONTEXT).expect("pinned core"));
+    merge_context_value(&mut core, &pinned(CORE_CONTEXT).expect("pinned core"))
+        .expect("the core @context alone fits the budget");
     core.freeze();
     core.source = Value::String(CORE_CONTEXT.to_owned());
     core
@@ -93,24 +94,82 @@ pub fn core_context_url(version: &str) -> Option<&'static str> {
 /// does not parse or carries no `@context` is a build defect rather than
 /// anything a request can cause —
 /// `every_pinned_context_parses_and_carries_an_at_context` fails on it.
-pub(crate) fn pinned(url: &str) -> Option<Value> {
-    let (_, body) = PINNED.iter().find(|(u, _)| *u == url)?;
-    let doc: Value = serde_json::from_str(body).ok()?;
-    doc.get("@context").cloned()
+///
+/// Each body is parsed once per process and shared: a resolution, a core
+/// fetch and `core_context` all ask for one.
+pub(crate) fn pinned(url: &str) -> Option<std::sync::Arc<Value>> {
+    static PARSED: std::sync::LazyLock<
+        std::collections::HashMap<&'static str, std::sync::Arc<Value>>,
+    > = std::sync::LazyLock::new(|| {
+        PINNED
+            .iter()
+            .filter_map(|(u, body)| {
+                let doc: Value = serde_json::from_str(body).ok()?;
+                Some((*u, std::sync::Arc::new(doc.get("@context")?.clone())))
+            })
+            .collect()
+    });
+    PARSED.get(url).cloned()
+}
+
+/// Is `url` one of the pinned documents? A table lookup, nothing parsed.
+pub(crate) fn is_pinned(url: &str) -> bool {
+    PINNED.iter().any(|(u, _)| *u == url)
 }
 
 /// Merge a pre-parsed Core @context value (4.4: merged last, so it wins).
-pub(crate) fn merge_context_value(ctx: &mut Context, v: &Value) {
+///
+/// # Errors
+/// `BadRequestData` when the user @context merged before it left too little
+/// of the budget for the Core terms: the request is refused rather than
+/// expanded under a Core context merged half way.
+pub(crate) fn merge_context_value(ctx: &mut Context, v: &Value) -> Result<(), NgsiError> {
     match v {
-        Value::Object(o) => {
-            let _ = ctx.merge_core_object(o);
-        }
-        Value::Array(items) => {
-            for i in items {
-                merge_context_value(ctx, i);
-            }
-        }
-        _ => {}
+        Value::Object(o) => ctx.merge_core_object(o),
+        Value::Array(items) => items.iter().try_for_each(|i| merge_context_value(ctx, i)),
+        _ => Ok(()),
+    }
+}
+
+/// Deepest nesting of @context arrays and documents one resolution walks.
+const MAX_CONTEXT_DEPTH: usize = 8;
+
+/// The caps and the merge rule both @context walkers apply — this module's
+/// [`resolve_with`] and the fetching `Loader` — so neither can drift from
+/// the other. 5.5.6: an @context that "is invalid" is BadRequestData; both
+/// caps are reached from client-supplied structure alone.
+pub(crate) fn check_depth(depth: usize) -> Result<(), NgsiError> {
+    if depth > MAX_CONTEXT_DEPTH {
+        return Err(NgsiError::BadRequestData(
+            "@context nesting too deep".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The [`MAX_CONTEXT_URLS`] cap, checked before the next URL is loaded with
+/// `loaded` URLs already loaded in this resolution.
+pub(crate) fn check_url_count(loaded: usize) -> Result<(), NgsiError> {
+    if loaded >= MAX_CONTEXT_URLS {
+        return Err(NgsiError::BadRequestData(format!(
+            "@context resolution exceeds {MAX_CONTEXT_URLS} referenced URLs"
+        )));
+    }
+    Ok(())
+}
+
+/// Merge one @context object found in the document at `base` (`None`:
+/// inline in the request). 5.5.7's Scoped Context prohibition binds the
+/// user @context; a document fetched from a pinned core URL is a Core
+/// @context, not client input, and merges under the Core rule.
+pub(crate) fn merge_document_object(
+    ctx: &mut Context,
+    obj: &serde_json::Map<String, Value>,
+    base: Option<&str>,
+) -> Result<(), NgsiError> {
+    match base {
+        Some(b) if is_pinned(b) => ctx.merge_core_object(obj),
+        _ => ctx.merge_object(obj),
     }
 }
 
@@ -145,7 +204,7 @@ pub fn resolve_with(loader: &dyn ContextLoader, user: &Value) -> Result<Context,
     merge_entry(loader, &mut ctx, user, 0, &mut urls, None)?;
     let core = pinned(CORE_CONTEXT)
         .ok_or_else(|| NgsiError::InternalError("the core @context is not pinned".into()))?;
-    merge_context_value(&mut ctx, &core);
+    merge_context_value(&mut ctx, &core)?;
     ctx.freeze();
     ctx.source = user.clone();
     Ok(ctx)
@@ -159,21 +218,13 @@ fn merge_entry(
     urls: &mut usize,
     base: Option<&str>,
 ) -> Result<(), NgsiError> {
-    if depth > 8 {
-        return Err(NgsiError::BadRequestData(
-            "@context nesting too deep".into(),
-        ));
-    }
+    check_depth(depth)?;
     match entry {
         Value::Array(items) => items
             .iter()
             .try_for_each(|i| merge_entry(loader, ctx, i, depth.saturating_add(1), urls, base)),
         Value::String(url) => {
-            if *urls >= MAX_CONTEXT_URLS {
-                return Err(NgsiError::BadRequestData(format!(
-                    "@context resolution exceeds {MAX_CONTEXT_URLS} referenced URLs"
-                )));
-            }
+            check_url_count(*urls)?;
             *urls = urls.saturating_add(1);
             let resolved = match base {
                 Some(b) if !url.starts_with("http://") && !url.starts_with("https://") => {
@@ -181,28 +232,29 @@ fn merge_entry(
                 }
                 _ => url.clone(),
             };
-            let doc = pinned(&resolved)
-                .or_else(|| loader.load(&resolved))
-                .ok_or_else(|| {
-                    NgsiError::LdContextNotAvailable(format!(
-                        "@context {resolved} is not available"
-                    ))
-                })?;
+            let shared = pinned(&resolved);
+            let loaded;
+            let doc: &Value = match &shared {
+                Some(d) => d,
+                None => {
+                    loaded = loader.load(&resolved).ok_or_else(|| {
+                        NgsiError::LdContextNotAvailable(format!(
+                            "@context {resolved} is not available"
+                        ))
+                    })?;
+                    &loaded
+                }
+            };
             merge_entry(
                 loader,
                 ctx,
-                &doc,
+                doc,
                 depth.saturating_add(1),
                 urls,
                 Some(&resolved),
             )
         }
-        // 5.5.7: a document fetched from a pinned core URL is a Core
-        // @context and merges under the Core rule; the rest is the user's.
-        Value::Object(obj) => match base {
-            Some(b) if pinned(b).is_some() => ctx.merge_core_object(obj),
-            _ => ctx.merge_object(obj),
-        },
+        Value::Object(obj) => merge_document_object(ctx, obj, base),
         Value::Null => Ok(()),
         _ => Err(NgsiError::BadRequestData("invalid @context entry".into())),
     }
@@ -373,7 +425,7 @@ mod tests {
         }
         let core = pinned(CORE_CONTEXT).expect("the Core @context is pinned");
         assert!(
-            matches!(core, Value::Object(_) | Value::Array(_) | Value::String(_)),
+            matches!(*core, Value::Object(_) | Value::Array(_) | Value::String(_)),
             "the Core @context is not a usable @context value: {core}"
         );
         assert!(
@@ -439,7 +491,29 @@ mod tests {
         merge_context_value(
             &mut ctx,
             &serde_json::json!([{"speed": "https://example.org/speed"}, 5]),
-        );
+        )
+        .expect("merged");
         assert_eq!(ctx.expand_key("speed"), "https://example.org/speed");
+    }
+
+    /// A user @context that leaves too little of the budget for the Core
+    /// terms is refused; it is never expanded under a Core merged half way.
+    #[test]
+    fn core_terms_survive_a_user_context_at_the_byte_budget() {
+        let big = format!("http://x/{}", "a".repeat(MAX_CONTEXT_BYTES - 200));
+        let user = serde_json::json!({"t": big});
+        let r = resolve_with(&PinnedOnly, &user);
+        assert!(
+            matches!(r, Err(NgsiError::BadRequestData(_))),
+            "the Core does not fit beside this user @context: {:?}",
+            r.map(|c| c.expand_key("location"))
+        );
+        // negative: a user @context well inside the budget keeps the Core
+        let ctx = resolve_with(&PinnedOnly, &serde_json::json!({"t": "http://x/t"}))
+            .expect("small @context");
+        assert_eq!(
+            ctx.expand_key("location"),
+            "https://uri.etsi.org/ngsi-ld/location"
+        );
     }
 }

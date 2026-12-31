@@ -2,6 +2,7 @@
 //! Unit tests of the notification pipeline, one module per clause or seam.
 
 use super::*;
+use antares_model::datetime::DateTimeExt;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod deleted_subscription_delivery {
@@ -82,7 +83,7 @@ mod interval_tests {
             "type": "Subscription",
             "createdAt": "2026-01-01T00:00:00Z",
         });
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = time::OffsetDateTime::now_utc().unix_millis();
         for interval in [1e18, 1e30, f64::MAX] {
             let due = due_at_ms(&sub, interval);
             assert!(
@@ -92,9 +93,9 @@ mod interval_tests {
         }
         // and an interval that DOES fit still schedules exactly one interval
         // past the anchor, so the guard costs the ordinary case nothing
-        let anchor = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        let anchor = antares_model::datetime::parse("2026-01-01T00:00:00Z")
             .expect("anchor")
-            .timestamp_millis();
+            .unix_millis();
         assert_eq!(due_at_ms(&sub, 30.0), anchor + 30_000);
     }
 
@@ -130,7 +131,7 @@ mod interval_tests {
     /// subscription: `next_sub`/`next_csub` are process-wide minima.
     #[test]
     fn the_sweep_clock_offset_survives_an_unschedulable_interval() {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = time::OffsetDateTime::now_utc().unix_millis();
         for interval in [1e18, f64::MAX] {
             let next = now_ms.saturating_add(interval_offset_ms(interval));
             assert!(next > now_ms, "sweep clock went backwards for {interval}");
@@ -209,9 +210,9 @@ mod endpoint_tests {
     /// failure and closes once the window elapses or a success lands.
     #[test]
     fn cooldown_gates_only_failed_subscriptions_within_the_window() {
-        let now = chrono::Utc::now();
-        let recent = (now - chrono::Duration::milliseconds(500)).to_rfc3339();
-        let old = (now - chrono::Duration::milliseconds(5_000)).to_rfc3339();
+        let now = time::OffsetDateTime::now_utc();
+        let recent = (now - time::Duration::milliseconds(500)).to_utc_millis();
+        let old = (now - time::Duration::milliseconds(5_000)).to_utc_millis();
         let sub = |status: &str, last_failure: &str| {
             json!({
                 "notification": {
@@ -806,6 +807,183 @@ mod change_pipeline {
         }
     }
 
+    /// S3-18 through a request: a change committed inside a request reaches
+    /// the matcher when the request ends, so a later commit made meanwhile
+    /// can be queued first. The matcher orders by the commit, not by the
+    /// queue: the subscriber's last notification holds the image committed
+    /// last.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_held_by_its_request_is_not_notified_after_a_newer_one() {
+        crate::allow_private();
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let inbox = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let sink = axum::Router::new().route(
+            "/notify",
+            axum::routing::post(move |axum::Json(n): axum::Json<Value>| {
+                let inbox = inbox.clone();
+                async move {
+                    inbox.lock().expect("lock").push(n);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, sink).await.expect("serve") });
+        let mut st = AppState::new("antares-held-change".into());
+        crate::wire(&mut st).await;
+        subscribe(&st, "held", &format!("http://{addr}/notify"), 30_000).await;
+        assert_eq!(create_vehicle(&st, 0).await, 201);
+        let speeds = || -> Vec<Value> {
+            seen.lock()
+                .expect("lock")
+                .iter()
+                .flat_map(|n| n["data"].as_array().cloned().unwrap_or_default())
+                .map(|e| e["speed"]["value"].clone())
+                .collect()
+        };
+        let wait_for = |n: usize| {
+            let speeds = &speeds;
+            async move {
+                for _ in 0..500 {
+                    if speeds().len() >= n {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("no notification {n}: {:?}", speeds());
+            }
+        };
+        wait_for(1).await;
+        const ID: &str = "urn:ngsi-ld:Vehicle:pipe0";
+        let image = |st: AppState, v: i64| async move {
+            let mut doc = st
+                .store
+                .get(&TenantId::default(), Kind::Entity, ID)
+                .await
+                .expect("get")
+                .expect("stored");
+            let o = doc.as_object_mut().expect("object");
+            let key = o
+                .keys()
+                .find(|k| k.ends_with("/speed"))
+                .cloned()
+                .expect("speed");
+            o[&key][0]["value"] = json!(v);
+            st.store
+                .upsert(&TenantId::default(), Kind::Entity, ID, doc)
+                .await
+                .expect("upsert");
+        };
+        // the older write commits inside a request that is still open
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let (written, committed) = tokio::sync::oneshot::channel::<()>();
+        let slot = Arc::new(std::sync::Mutex::new(Some((held, written))));
+        let app = axum::Router::new()
+            .route(
+                "/held",
+                axum::routing::post(
+                    move |axum::extract::State(st): axum::extract::State<AppState>| {
+                        let slot = slot.clone();
+                        async move {
+                            image(st, 1).await;
+                            let taken = slot.lock().expect("lock").take();
+                            if let Some((held, written)) = taken {
+                                let _ = written.send(());
+                                let _ = held.await;
+                            }
+                            axum::http::StatusCode::NO_CONTENT
+                        }
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                st.clone(),
+                crate::history::layer,
+            ))
+            .with_state(st.clone());
+        let request = tokio::spawn(
+            app.oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/held")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            ),
+        );
+        committed.await.expect("the older write committed");
+        // the newer write commits outside any request and is queued at once
+        image(st.clone(), 2).await;
+        wait_for(2).await;
+        let _ = release.send(());
+        request.await.expect("task").expect("response");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            speeds().last(),
+            Some(&json!(2)),
+            "the image committed last is notified last: {:?}",
+            speeds()
+        );
+    }
+
+    /// A delivery's bookkeeping lands in the mirror after the row commit,
+    /// so a client update or delete may have reached the mirror first: the
+    /// older copy neither undoes the update nor brings the deleted
+    /// subscription back.
+    #[test]
+    fn bookkeeping_never_overwrites_a_newer_mirror_entry() {
+        let mut st = AppState::new("antares-booked".into());
+        let mirror = Arc::new(crate::mirror::SubMirror::default());
+        st.sub_mirror = Some(mirror.clone());
+        let t = TenantId::default();
+        let sub = |modified: &str, active: bool, sent: u64| {
+            json!({"id": "urn:ngsi-ld:Subscription:booked", "type": "Subscription",
+                "entities": [{"type": "Vehicle"}], "isActive": active,
+                "modifiedAt": modified,
+                "notification": {"endpoint": {"uri": "http://127.0.0.1:9/n"}, "timesSent": sent}})
+        };
+        let id = "urn:ngsi-ld:Subscription:booked";
+        mirror.apply(t.as_str(), id, Some(sub("2026-01-01T00:00:02Z", false, 0)));
+        // booked against the row before the pause
+        super::super::delivery::mirror_bookkeeping(
+            &st,
+            &t,
+            Kind::Subscription,
+            id,
+            Some(sub("2026-01-01T00:00:01Z", true, 1)),
+        );
+        let held = mirror.docs(t.as_str());
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0]["isActive"], json!(false), "the pause was undone");
+        // booked against the row after it: applied
+        super::super::delivery::mirror_bookkeeping(
+            &st,
+            &t,
+            Kind::Subscription,
+            id,
+            Some(sub("2026-01-01T00:00:02Z", false, 2)),
+        );
+        assert_eq!(
+            mirror.docs(t.as_str())[0]["notification"]["timesSent"],
+            json!(2)
+        );
+        // deleted meanwhile: not brought back
+        mirror.apply(t.as_str(), id, None);
+        super::super::delivery::mirror_bookkeeping(
+            &st,
+            &t,
+            Kind::Subscription,
+            id,
+            Some(sub("2026-01-01T00:00:02Z", false, 3)),
+        );
+        assert!(
+            mirror.docs(t.as_str()).is_empty(),
+            "a deleted subscription came back"
+        );
+    }
+
     /// Every accepted change is counted until its pass has run, so a drain
     /// that waits for zero closes the pool only after the last delivery.
     #[tokio::test(flavor = "multi_thread")]
@@ -1137,6 +1315,13 @@ mod clause_5_8_6_deletion_payload {
             ),
             ("JsonProperty", "json", json!("urn:ngsi-ld:null")),
             ("VocabProperty", "vocab", json!("urn:ngsi-ld:null")),
+            ("ListProperty", "valueList", json!(["urn:ngsi-ld:null"])),
+            // the null is no Entity id, so it is not wrapped as one (ETSI 046_47)
+            (
+                "ListRelationship",
+                "objectList",
+                json!(["urn:ngsi-ld:null"]),
+            ),
         ];
         for (atype, member, null_value) in cases {
             let before = json!({
@@ -1915,6 +2100,59 @@ mod delivery_policy_tests {
         assert_eq!(n["status"], json!("failed"));
     }
 
+    /// The retry chains are bounded: past the free slots a failed
+    /// notification is settled at once, its dead letter written after the
+    /// first attempt instead of a chain holding the payload.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_past_the_retry_slots_is_dead_lettered_at_once() {
+        let (mut st, t) = state(policy(3, 20_000));
+        st.retry_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let (uri, hits) = flaky_endpoint(usize::MAX).await;
+        let sub = subscribe(&st, &t, SUB_ID, &uri).await;
+        send(&st, &t, &sub).await;
+        wait_until(
+            || async { !letters(&st, &t).await.is_empty() },
+            "dead letter",
+        )
+        .await;
+        let l = letters(&st, &t).await;
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0]["attempts"], json!(1), "no retry was made");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A tenant holding its whole share of the retry chains has its next
+    /// failure settled at once, while the broker still has chains free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_past_the_tenants_retry_share_is_dead_lettered_at_once() {
+        let (st, _) = state(policy(3, 20_000));
+        // a Tenant of its own: the share is per Tenant and process-wide
+        let t = TenantId::new("retry-share").expect("tenant");
+        let share = super::retry::RETRY_SHARES.of(&t);
+        let held = share
+            .clone()
+            .try_acquire_many_owned(
+                u32::try_from(super::retry::RETRY_CHAINS_PER_TENANT).expect("small"),
+            )
+            .expect("the tenant's whole share");
+        let (uri, hits) = flaky_endpoint(usize::MAX).await;
+        let sub = subscribe(&st, &t, SUB_ID, &uri).await;
+        send(&st, &t, &sub).await;
+        wait_until(
+            || async { !letters(&st, &t).await.is_empty() },
+            "dead letter",
+        )
+        .await;
+        let l = letters(&st, &t).await;
+        assert_eq!(l[0]["attempts"], json!(1), "no retry was made");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            st.retry_slots.available_permits() > 0,
+            "the broker had chains free"
+        );
+        drop(held);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_default_policy_never_retries_and_never_dead_letters() {
         let (st, t) = state(DeliveryPolicy::default());
@@ -2199,12 +2437,12 @@ mod clause_5_8_6_periodic_sweep {
     /// A periodic subscription created `age_s` seconds ago with a one-second
     /// interval — due on the next sweep.
     fn periodic(id: &str, uri: &str, entities: Value, age_s: i64) -> Value {
-        let created = chrono::Utc::now() - chrono::Duration::seconds(age_s);
+        let created = time::OffsetDateTime::now_utc() - time::Duration::seconds(age_s);
         json!({
             "id": id,
             "type": "Subscription",
             "timeInterval": 1,
-            "createdAt": created.to_rfc3339(),
+            "createdAt": created.to_utc_millis(),
             "entities": entities,
             "notification": {"endpoint": {"uri": uri, "accept": "application/json"}},
         })
@@ -2371,7 +2609,7 @@ mod clause_5_8_6_periodic_sweep {
             10,
         );
         install(&st, &tenant, &sub).await;
-        let armed = chrono::Utc::now().timestamp_millis() + 60_000;
+        let armed = time::OffsetDateTime::now_utc().unix_millis() + 60_000;
         mirror.next_sub_sweep_ms.store(armed, Relaxed);
 
         interval_tick(&st).await;
@@ -2404,7 +2642,7 @@ mod clause_5_8_6_periodic_sweep {
             "with the clock cleared the due subscription fires"
         );
         assert!(
-            mirror.next_sub_sweep_ms.load(Relaxed) > chrono::Utc::now().timestamp_millis(),
+            mirror.next_sub_sweep_ms.load(Relaxed) > time::OffsetDateTime::now_utc().unix_millis(),
             "after firing, the clock points at the next due instant"
         );
     }
@@ -2418,7 +2656,7 @@ mod clause_5_8_6_periodic_sweep {
     async fn a_written_csource_subscription_clears_the_csub_sweep_clock() {
         use std::sync::atomic::Ordering::Relaxed;
         let (_st, mirror, _tenant) = state_with_mirror("antares-csub-clock");
-        let armed = chrono::Utc::now().timestamp_millis() + 600_000;
+        let armed = time::OffsetDateTime::now_utc().unix_millis() + 600_000;
         mirror.next_csub_sweep_ms.store(armed, Relaxed);
         assert_eq!(
             mirror.next_csub_sweep_ms.load(Relaxed),
@@ -2448,11 +2686,157 @@ mod clause_5_8_6_periodic_sweep {
         interval_tick(&st).await;
 
         let parked = mirror.next_csub_sweep_ms.load(Relaxed);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = time::OffsetDateTime::now_utc().unix_millis();
         assert!(
             parked > now + 1_000,
             "an idle sweep parked until {parked} ({} ms out) — the poll is still the fast path",
             parked - now
+        );
+    }
+
+    /// The paged sweep holds no more pages than it can send: a page is read
+    /// only once a delivery slot can take it. Against an endpoint that holds
+    /// every request open, the tick stops reading at the tenant's share, so
+    /// the Vehicles deleted meanwhile are never read and never notified.
+    /// Reading ahead of the sends instead holds the whole match set in memory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn periodic_sweep_reads_no_page_ahead_of_a_delivery_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        crate::allow_private();
+        let arrived: Arc<AtomicUsize> = Arc::default();
+        let notified: Arc<AtomicUsize> = Arc::default();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (a, n, g) = (arrived.clone(), notified.clone(), gate.clone());
+        let app = axum::Router::new().route(
+            "/notify",
+            axum::routing::post(move |body: String| {
+                let (a, n, g) = (a.clone(), n.clone(), g.clone());
+                async move {
+                    a.fetch_add(1, SeqCst);
+                    let _open = g.acquire().await;
+                    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    n.fetch_add(v["data"].as_array().map_or(0, Vec::len), SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let (mut st, _mirror, _) = state_with_mirror("antares-periodic-backpressure");
+        // its own tenant: the share is per tenant and process-wide
+        let tenant = TenantId::new("periodicbackpressure").expect("tenant");
+        st.max_limit = 1;
+        let share = *DELIVERY_WIDTH_PER_TENANT;
+        let n = share * 3;
+        let ids: Vec<String> = (0..n)
+            .map(|i| format!("urn:ngsi-ld:Vehicle:bp{i:03}"))
+            .collect();
+        for id in &ids {
+            st.store
+                .create(&tenant, Kind::Entity, id, entity(id, "Vehicle"))
+                .await
+                .expect("entity row");
+        }
+        install(
+            &st,
+            &tenant,
+            &periodic(
+                "urn:ngsi-ld:Subscription:backpressure",
+                &format!("http://{addr}/notify"),
+                json!([{"type": format!("{DC}/Vehicle")}]),
+                10,
+            ),
+        )
+        .await;
+        let sweep = {
+            let st = st.clone();
+            tokio::spawn(async move { interval_tick(&st).await })
+        };
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(10 * crate::state::slow_factor());
+        while arrived.load(SeqCst) < share {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the share never filled: {}",
+                arrived.load(SeqCst)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // give a read-ahead sweep the time to read every page
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for id in &ids {
+            st.store
+                .delete(&tenant, Kind::Entity, id)
+                .await
+                .expect("delete");
+        }
+        gate.add_permits(n * 4);
+        sweep.await.expect("sweep");
+        let sent = notified.load(SeqCst);
+        assert!(
+            sent < n,
+            "{sent} of {n} Vehicles were notified: every page was read before a slot could send it"
+        );
+    }
+
+    /// 5.8.6 sends the periodic Notification "when the time interval (in
+    /// seconds) specified in such value field is reached", and none when
+    /// nothing matches. A firing with nothing to send is therefore over until
+    /// the next interval: re-arming the sweep clock for the next tick re-reads
+    /// the subscription's whole match set twice a second.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_periodic_firing_parks_the_sweep_clock_for_its_interval() {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::allow_private();
+        let (uri, seen) = recording_endpoint().await;
+        let (st, mirror, tenant) = state_with_mirror("antares-periodic-empty-clock");
+        let mut sub = periodic(
+            "urn:ngsi-ld:Subscription:empty",
+            &uri,
+            json!([{"type": format!("{DC}/Vehicle")}]),
+            7200,
+        );
+        sub["timeInterval"] = json!(3600);
+        install(&st, &tenant, &sub).await;
+
+        interval_tick(&st).await;
+        let next = mirror.next_sub_sweep_ms.load(Relaxed);
+        assert!(
+            next > time::OffsetDateTime::now_utc().unix_millis() + 60_000,
+            "a firing with nothing to send must not re-arm the sweep for the next tick: {next}"
+        );
+
+        // a Vehicle that appears inside the interval waits for the next one
+        st.store
+            .create(
+                &tenant,
+                Kind::Entity,
+                "urn:ngsi-ld:Vehicle:late",
+                entity("urn:ngsi-ld:Vehicle:late", "Vehicle"),
+            )
+            .await
+            .expect("entity row");
+        mirror.next_sub_sweep_ms.store(0, Relaxed);
+        interval_tick(&st).await;
+        assert!(
+            seen.lock().expect("recorded bodies").is_empty(),
+            "the interval after an empty firing has not been reached"
+        );
+
+        // a write to the subscription makes it new again
+        install_again(&mirror, &tenant, &sub);
+        interval_tick(&st).await;
+        assert_eq!(seen.lock().expect("recorded bodies").len(), 1);
+    }
+
+    fn install_again(mirror: &SubMirror, tenant: &TenantId, sub: &Value) {
+        mirror.apply(
+            tenant.as_str(),
+            sub["id"].as_str().expect("sub id"),
+            Some(sub.clone()),
         );
     }
 }
@@ -2635,8 +3019,7 @@ mod interval_claim {
     /// The multi-pod claim stamps that member to win the firing, so a due
     /// subscription that then matches nothing must have the stamp put back:
     /// otherwise a client reads a notification instant for a notification
-    /// that never happened, and the subscription — still owing its firing —
-    /// waits out a whole interval that the single-process path does not.
+    /// that never happened.
     #[tokio::test]
     async fn a_claimed_firing_that_matches_nothing_leaves_no_notification_instant() {
         let tenant = TenantId::new("default").expect("tenant");
@@ -2982,6 +3365,111 @@ mod delivery_share {
             in_flight <= *DELIVERY_WIDTH_PER_TENANT,
             "one tenant held {in_flight} of the {} delivery slots",
             *DELIVERY_WIDTH
+        );
+    }
+
+    /// The share bounds a Tenant, and the sweep must not turn it back into a
+    /// broker-wide wait: a Tenant whose endpoint never answers waits for its
+    /// own share, and a Tenant swept after it still receives its periodic
+    /// Notification on time (5.8.6) instead of after the first Tenant's
+    /// endpoint timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tenant_waiting_for_its_share_does_not_hold_back_another_tenants_sweep() {
+        use std::sync::atomic::Ordering::SeqCst;
+        crate::allow_private();
+        let hang = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let hang_addr = hang.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = hang.accept().await {
+                held.push(s);
+            }
+        });
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&answered);
+        let ok = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let ok_addr = ok.local_addr().expect("addr");
+        let app = axum::Router::new().route(
+            "/notify",
+            axum::routing::post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(ok, app).await.expect("serve") });
+        let st = AppState::new("antares-sweep-per-tenant".into());
+        // the tenant list is swept in name order: the hanging one first
+        let hog = TenantId::new("aaasweephog").expect("tenant");
+        let other = TenantId::new("zzzsweepother").expect("tenant");
+        let periodic = |id: &str, uri: String| {
+            json!({
+                "id": id,
+                "type": "Subscription",
+                "status": "active",
+                "timeInterval": 1,
+                "createdAt": "2020-01-01T00:00:00Z",
+                "entities": [{
+                    "type": "https://uri.etsi.org/ngsi-ld/default-context/Vehicle"
+                }],
+                "notification": {"endpoint": {"uri": uri, "timeout": 30_000}},
+            })
+        };
+        for t in [&hog, &other] {
+            st.store
+                .create(
+                    t,
+                    Kind::Entity,
+                    "urn:ngsi-ld:Vehicle:sweep",
+                    json!({
+                        "id": "urn:ngsi-ld:Vehicle:sweep",
+                        "type": ["https://uri.etsi.org/ngsi-ld/default-context/Vehicle"],
+                    }),
+                )
+                .await
+                .expect("seed entity");
+        }
+        // one more than the share: the last waits for a slot the hanging
+        // endpoint holds for its whole timeout
+        for i in 0..=*DELIVERY_WIDTH_PER_TENANT {
+            let id = format!("urn:ngsi-ld:Subscription:sweep-hog-{i}");
+            st.store
+                .create(
+                    &hog,
+                    Kind::Subscription,
+                    &id,
+                    periodic(&id, format!("http://{hang_addr}/notify")),
+                )
+                .await
+                .expect("seed subscription");
+        }
+        let id = "urn:ngsi-ld:Subscription:sweep-other";
+        st.store
+            .create(
+                &other,
+                Kind::Subscription,
+                id,
+                periodic(id, format!("http://{ok_addr}/notify")),
+            )
+            .await
+            .expect("seed subscription");
+        let sweep = tokio::spawn(async move { interval_tick(&st).await });
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(5 * crate::state::slow_factor());
+        while answered.load(SeqCst) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        sweep.abort();
+        assert_eq!(
+            answered.load(SeqCst),
+            1,
+            "the second Tenant waited for the first Tenant's endpoint timeout"
         );
     }
 

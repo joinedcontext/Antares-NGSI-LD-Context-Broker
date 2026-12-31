@@ -25,6 +25,8 @@ pub struct Double {
     delete_on_get: bool,
     racing_write: Option<Value>,
     raced: AtomicBool,
+    /// The kind whose read the racing write follows.
+    race_kind: Kind,
     refuse_registrations: bool,
     refuse_doc: Option<(Kind, String)>,
     refuse_create: Option<(Kind, String)>,
@@ -34,9 +36,19 @@ pub struct Double {
     rows_read: AtomicUsize,
     registration_reads: AtomicUsize,
     tenant_probes: AtomicUsize,
+    /// The change hook the API installed, so a test can call it the way a
+    /// driver would.
+    hook: std::sync::Mutex<Option<antares_store::ChangeHook>>,
+    /// A count-only windowed read (`list_slice` with limit 0) fails.
+    refuse_count: bool,
 }
 
 impl Double {
+    /// The change hook the API installed through this driver.
+    pub fn change_hook(&self) -> Option<antares_store::ChangeHook> {
+        self.hook.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     /// `list` fails its first `n` calls and then behaves. It stands for both
     /// reachable causes at once: the transient connection failure, and the
     /// `TooManyResults` ceiling a tenant crosses and then drops back under.
@@ -47,6 +59,7 @@ impl Double {
             delete_on_get: false,
             racing_write: None,
             raced: AtomicBool::new(false),
+            race_kind: Kind::Entity,
             refuse_registrations: false,
             refuse_doc: None,
             refuse_create: None,
@@ -56,6 +69,17 @@ impl Double {
             rows_read: AtomicUsize::new(0),
             registration_reads: AtomicUsize::new(0),
             tenant_probes: AtomicUsize::new(0),
+            hook: std::sync::Mutex::new(None),
+            refuse_count: false,
+        }
+    }
+
+    /// A count of a kind (`list_slice` asking for no rows) fails as a lost
+    /// connection does; every other read behaves.
+    pub fn refusing_count(inner: Arc<dyn CurrentStateDriver>) -> Self {
+        Self {
+            refuse_count: true,
+            ..Self::flaky_list(inner, 0)
         }
     }
 
@@ -70,6 +94,7 @@ impl Double {
             delete_on_get: false,
             racing_write: None,
             raced: AtomicBool::new(false),
+            race_kind: Kind::Entity,
             refuse_registrations: false,
             refuse_doc: None,
             refuse_create: None,
@@ -79,6 +104,8 @@ impl Double {
             rows_read: AtomicUsize::new(0),
             registration_reads: AtomicUsize::new(0),
             tenant_probes: AtomicUsize::new(0),
+            hook: std::sync::Mutex::new(None),
+            refuse_count: false,
         }
     }
 
@@ -93,6 +120,7 @@ impl Double {
             delete_on_get: true,
             racing_write: None,
             raced: AtomicBool::new(false),
+            race_kind: Kind::Entity,
             refuse_registrations: false,
             refuse_doc: None,
             refuse_create: None,
@@ -102,6 +130,8 @@ impl Double {
             rows_read: AtomicUsize::new(0),
             registration_reads: AtomicUsize::new(0),
             tenant_probes: AtomicUsize::new(0),
+            hook: std::sync::Mutex::new(None),
+            refuse_count: false,
         }
     }
 
@@ -118,6 +148,7 @@ impl Double {
             delete_on_get: false,
             racing_write: Some(replacement),
             raced: AtomicBool::new(false),
+            race_kind: Kind::Entity,
             refuse_registrations: false,
             refuse_doc: None,
             refuse_create: None,
@@ -127,6 +158,8 @@ impl Double {
             rows_read: AtomicUsize::new(0),
             registration_reads: AtomicUsize::new(0),
             tenant_probes: AtomicUsize::new(0),
+            hook: std::sync::Mutex::new(None),
+            refuse_count: false,
         }
     }
 
@@ -134,13 +167,25 @@ impl Double {
         let Some(doc) = &self.racing_write else {
             return Ok(());
         };
-        if kind != Kind::Entity || self.raced.swap(true, Ordering::SeqCst) {
+        if kind != self.race_kind || self.raced.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
         if self.inner.get(tenant, kind, id).await?.is_some() {
             self.inner.upsert(tenant, kind, id, doc.clone()).await?;
         }
         Ok(())
+    }
+
+    /// [`Self::racing_write`] after the read of a document of `kind`.
+    pub fn racing_write_of(
+        inner: Arc<dyn CurrentStateDriver>,
+        kind: Kind,
+        replacement: Value,
+    ) -> Self {
+        Self {
+            race_kind: kind,
+            ..Self::racing_write(inner, replacement)
+        }
     }
 
     /// The registration read fails while everything else keeps working —
@@ -155,6 +200,7 @@ impl Double {
             delete_on_get: false,
             racing_write: None,
             raced: AtomicBool::new(false),
+            race_kind: Kind::Entity,
             refuse_registrations: true,
             refuse_doc: None,
             refuse_create: None,
@@ -164,6 +210,8 @@ impl Double {
             rows_read: AtomicUsize::new(0),
             registration_reads: AtomicUsize::new(0),
             tenant_probes: AtomicUsize::new(0),
+            hook: std::sync::Mutex::new(None),
+            refuse_count: false,
         }
     }
 
@@ -178,6 +226,7 @@ impl Double {
             delete_on_get: false,
             racing_write: None,
             raced: AtomicBool::new(false),
+            race_kind: Kind::Entity,
             refuse_registrations: false,
             refuse_doc: Some((kind, id.to_owned())),
             refuse_create: None,
@@ -187,12 +236,16 @@ impl Double {
             rows_read: AtomicUsize::new(0),
             registration_reads: AtomicUsize::new(0),
             tenant_probes: AtomicUsize::new(0),
+            hook: std::sync::Mutex::new(None),
+            refuse_count: false,
         }
     }
 
-    /// The INSERT (create or upsert) of one document fails while the rest of the store keeps
+    /// The INSERT (create or upsert) of one document, or its conditional
+    /// delete, fails while the rest of the store keeps
     /// working — a backend that refuses one write, or loses the connection
-    /// between two of them. A caller that discards the result writes nothing
+    /// between two of them. A multi-row create or upsert holding it fails
+    /// whole, as its one transaction would. A caller that discards the result writes nothing
     /// and reports the document as stored.
     pub fn refusing_create(inner: Arc<dyn CurrentStateDriver>, kind: Kind, id: &str) -> Self {
         Self {
@@ -201,6 +254,7 @@ impl Double {
             delete_on_get: false,
             racing_write: None,
             raced: AtomicBool::new(false),
+            race_kind: Kind::Entity,
             refuse_registrations: false,
             refuse_doc: None,
             refuse_create: Some((kind, id.to_owned())),
@@ -210,6 +264,8 @@ impl Double {
             rows_read: AtomicUsize::new(0),
             registration_reads: AtomicUsize::new(0),
             tenant_probes: AtomicUsize::new(0),
+            hook: std::sync::Mutex::new(None),
+            refuse_count: false,
         }
     }
 
@@ -328,6 +384,9 @@ impl CurrentStateDriver for Double {
         limit: usize,
     ) -> Result<(Vec<Value>, usize), NgsiError> {
         self.pool_wall()?;
+        if self.refuse_count && limit == 0 {
+            return Err(NgsiError::InternalError("count refused".into()));
+        }
         self.inner.list_slice(tenant, kind, offset, limit).await
     }
 
@@ -338,6 +397,7 @@ impl CurrentStateDriver for Double {
         self.inner.close().await;
     }
     fn set_change_hook(&self, h: antares_store::ChangeHook) {
+        *self.hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(h.clone());
         self.inner.set_change_hook(h);
     }
     async fn create(
@@ -356,6 +416,9 @@ impl CurrentStateDriver for Double {
         tenant: &TenantId,
         items: Vec<(String, Value)>,
     ) -> Result<Vec<bool>, NgsiError> {
+        for (id, _) in &items {
+            self.refused_create(Kind::Entity, id)?;
+        }
         self.inner.batch_create(tenant, items).await
     }
     async fn batch_delete(
@@ -370,6 +433,9 @@ impl CurrentStateDriver for Double {
         tenant: &TenantId,
         items: Vec<(String, Value)>,
     ) -> Result<Vec<bool>, NgsiError> {
+        for (id, _) in &items {
+            self.refused_create(Kind::Entity, id)?;
+        }
         self.inner.batch_upsert(tenant, items).await
     }
     async fn upsert(
@@ -410,6 +476,7 @@ impl CurrentStateDriver for Double {
         keep: &(dyn for<'v> Fn(&'v Value) -> bool + Sync),
     ) -> Result<bool, NgsiError> {
         self.race(tenant, Kind::Entity, id).await?;
+        self.refused_create(Kind::Entity, id)?;
         self.inner.delete_entity_if(tenant, id, keep).await
     }
     async fn matching_registrations(

@@ -503,6 +503,110 @@ async fn clause_5_8_6_origin_csf_gates_inbound_notifications() {
     );
 }
 
+/// 5.8.6 splitEntities=true: the merge runs after the acknowledgement, so
+/// it takes one of the broker's merge slots first; with none free the
+/// notification is answered 503 with Retry-After and no merge starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_notification_without_a_merge_slot_is_refused() {
+    allow_private();
+    std::env::set_var("ANTARES_PUBLIC_URL", "http://127.0.0.1:9999");
+    let mut st = AppState::new("antares-split-full".into());
+    st.split_merges = Arc::new(tokio::sync::Semaphore::new(0));
+    antares_api::wire(&mut st).await;
+
+    let (remote_port, remote_seen) = recording_mock();
+    let (brand_port, brand_seen) = recording_mock();
+    for (id, port, op) in [
+        ("split-full-origin", remote_port, "federationOps"),
+        ("split-full-brand", brand_port, "retrieveEntity"),
+    ] {
+        let reg = json!({
+            "id": format!("urn:ngsi-ld:ContextSourceRegistration:{id}"),
+            "type": "ContextSourceRegistration",
+            "information": [{"entities": [{"type": "Vehicle"}]}],
+            "operations": [op],
+            "endpoint": format!("http://127.0.0.1:{port}"),
+        });
+        let (status, body) = send(
+            &st,
+            "POST",
+            "/ngsi-ld/v1/csourceRegistrations",
+            Some(reg.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (orig_port, orig_seen) = recording_mock();
+    let sub = json!({
+        "id": "urn:ngsi-ld:Subscription:ds-split-full",
+        "type": "Subscription",
+        "entities": [{"type": "Vehicle"}],
+        "splitEntities": true,
+        "notification": {"endpoint": {"uri": format!("http://127.0.0.1:{orig_port}/notify")}},
+    });
+    let (status, body) = send(
+        &st,
+        "POST",
+        "/ngsi-ld/v1/subscriptions",
+        Some(sub.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    wait_for("the forwarded remote subscription", || {
+        remote_seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .any(|r| r.starts_with("POST /ngsi-ld/v1/subscriptions"))
+    })
+    .await;
+    let remote_id = {
+        let seen = remote_seen.lock().expect("seen");
+        let r = seen
+            .iter()
+            .find(|r| r.starts_with("POST /ngsi-ld/v1/subscriptions"))
+            .expect("post")
+            .clone();
+        serde_json::from_str::<Value>(r.split("\n\n").nth(1).expect("body")).expect("json")["id"]
+            .as_str()
+            .expect("remote id")
+            .to_owned()
+    };
+    let inbound = json!({
+        "type": "Notification",
+        "subscriptionId": remote_id,
+        "data": [{"id": "urn:ngsi-ld:Vehicle:full1", "type": "Vehicle",
+                  "speed": {"type": "Property", "value": 99}}],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/ex/v1/remote-notify")
+        .header("Content-Type", "application/json")
+        .header("Content-Length", inbound.len())
+        .body(Body::from(inbound))
+        .expect("request");
+    let res = antares_api::router(st.clone())
+        .oneshot(req)
+        .await
+        .expect("response");
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        res.headers().contains_key("Retry-After"),
+        "{:?}",
+        res.headers()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        brand_seen.lock().expect("seen").is_empty(),
+        "no merge retrieval started"
+    );
+    assert!(
+        orig_seen.lock().expect("seen").is_empty(),
+        "nothing was delivered"
+    );
+}
+
 /// 5.8.6 splitEntities=true: the Entities of an inbound Notification shall
 /// be retrieved from all OTHER Context Sources (never the origin), merged
 /// with the notified fragments, and re-filtered by the local Subscription's
@@ -1080,9 +1184,9 @@ async fn clause_6_3_18_forwarded_copy_extends_the_via_chain() {
 
 /// 6.3.18: the Via header exists "to avoid infinite loops". A forwarded
 /// Subscription copy whose chain already names THIS broker has looped back
-/// (two mutually registered brokers, 5.8.1.4): it is stored and serves
-/// locally, but produces NO further forwarded copy — otherwise each round
-/// trip creates two more Subscriptions without bound.
+/// (two mutually registered brokers, 5.8.1.4): it is refused with 508
+/// (TS 104 175 9.7), so it is neither stored nor forwarded again —
+/// otherwise each round trip creates two more Subscriptions without bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn clause_6_3_18_a_looped_copy_is_not_reforwarded() {
     allow_private();
@@ -1122,8 +1226,8 @@ async fn clause_6_3_18_a_looped_copy_is_not_reforwarded() {
     .await;
     assert_eq!(
         status,
-        StatusCode::CREATED,
-        "the looped copy still serves locally: {body}"
+        StatusCode::LOOP_DETECTED,
+        "the copy is refused where the loop closes: {body}"
     );
     // positive control second: a fresh Subscription with no chain forwards,
     // which also brackets the wait — by the time the control's copy arrives,
@@ -1913,4 +2017,251 @@ async fn the_internal_distsub_endpoint_cannot_be_named_by_a_client() {
     // and nothing was stored under that id
     let (status, _) = send(&st, "GET", &format!("/ngsi-ld/v1/subscriptions/{id}"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "no subscription was created");
+}
+
+/// 5.8.2.4: the update re-maps the Subscription to its Registration
+/// Subscription, which is updated per 5.11.3 — and 5.11.3.4 notifies "all
+/// currently matching" registrations after an update. A Subscription widened
+/// from Vehicle to Building therefore reaches the Building-only Context
+/// Source it did not match before (5.11.2.4 newlyMatching).
+#[tokio::test(flavor = "multi_thread")]
+async fn clause_5_8_2_4_widening_update_reaches_a_newly_matching_source() {
+    allow_private();
+    std::env::set_var("ANTARES_PUBLIC_URL", "http://127.0.0.1:9999");
+    let mut st = AppState::new("antares-distsub-widen".into());
+    antares_api::wire(&mut st).await;
+    let (port, seen) = recording_mock();
+    let reg = json!({"id": "urn:ngsi-ld:ContextSourceRegistration:w1",
+        "type": "ContextSourceRegistration",
+        "information": [{"entities": [{"type": "Building"}]}],
+        "operations": ["federationOps"],
+        "endpoint": format!("http://127.0.0.1:{port}")});
+    let (s, _) = send(
+        &st,
+        "POST",
+        "/ngsi-ld/v1/csourceRegistrations",
+        Some(reg.to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let sub = json!({"id": "urn:ngsi-ld:Subscription:widen", "type": "Subscription",
+        "entities": [{"type": "Vehicle"}],
+        "notification": {"endpoint": {"uri": "http://127.0.0.1:9998/o"}}});
+    let (s, _) = send(
+        &st,
+        "POST",
+        "/ngsi-ld/v1/subscriptions",
+        Some(sub.to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        seen.lock().expect("seen").is_empty(),
+        "a Vehicle Subscription has no copy at a Building source"
+    );
+    let patch = json!({"entities": [{"type": "Building"}]}).to_string();
+    let (s, _) = send(
+        &st,
+        "PATCH",
+        "/ngsi-ld/v1/subscriptions/urn:ngsi-ld:Subscription:widen",
+        Some(patch),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_for("a copy at the newly matching source", || {
+        seen.lock()
+            .expect("seen")
+            .iter()
+            .any(|r| r.starts_with("POST /ngsi-ld/v1/subscriptions"))
+    })
+    .await;
+}
+
+/// 5.8.2.4 the other way: narrowed from Vehicle to Building, the Subscription
+/// no longer matches the Vehicle source, whose copy is deleted there
+/// (5.11.2.4 noLongerMatching) instead of notifying on for a selector the
+/// subscriber dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn clause_5_8_2_4_narrowing_update_deletes_the_copy_that_no_longer_matches() {
+    allow_private();
+    std::env::set_var("ANTARES_PUBLIC_URL", "http://127.0.0.1:9999");
+    let mut st = AppState::new("antares-distsub-narrow".into());
+    antares_api::wire(&mut st).await;
+    let (port, seen) = recording_mock();
+    let reg = json!({"id": "urn:ngsi-ld:ContextSourceRegistration:n1",
+        "type": "ContextSourceRegistration",
+        "information": [{"entities": [{"type": "Vehicle"}]}],
+        "operations": ["federationOps"],
+        "endpoint": format!("http://127.0.0.1:{port}")});
+    let (s, _) = send(
+        &st,
+        "POST",
+        "/ngsi-ld/v1/csourceRegistrations",
+        Some(reg.to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let sub = json!({"id": "urn:ngsi-ld:Subscription:narrow", "type": "Subscription",
+        "entities": [{"type": "Vehicle"}],
+        "notification": {"endpoint": {"uri": "http://127.0.0.1:9998/o"}}});
+    let (s, _) = send(
+        &st,
+        "POST",
+        "/ngsi-ld/v1/subscriptions",
+        Some(sub.to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    wait_for("the copy at the Vehicle source", || {
+        seen.lock()
+            .expect("seen")
+            .iter()
+            .any(|r| r.starts_with("POST /ngsi-ld/v1/subscriptions"))
+    })
+    .await;
+    let patch = json!({"entities": [{"type": "Building"}]}).to_string();
+    let (s, _) = send(
+        &st,
+        "PATCH",
+        "/ngsi-ld/v1/subscriptions/urn:ngsi-ld:Subscription:narrow",
+        Some(patch),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_for(
+        "the copy deleted at the source that no longer matches",
+        || {
+            seen.lock()
+                .expect("seen")
+                .iter()
+                .any(|r| r.starts_with("DELETE /ngsi-ld/v1/subscriptions/"))
+        },
+    )
+    .await;
+}
+
+/// 5.8.6 splitEntities=true: the notifying source is answered before the
+/// fragments are merged with what the other Context Sources hold, so a slow
+/// other source never holds the source's notification request open (and
+/// never makes it book a failure and retry); the merged notification still
+/// reaches the subscriber.
+#[tokio::test(flavor = "multi_thread")]
+async fn clause_5_8_6_a_split_notification_is_acknowledged_before_the_merge() {
+    allow_private();
+    std::env::set_var("ANTARES_PUBLIC_URL", "http://127.0.0.1:9999");
+    let mut st = AppState::new("antares-split-ack".into());
+    antares_api::wire(&mut st).await;
+    let (remote_port, remote_seen) = recording_mock();
+    let reg = json!({
+        "id": "urn:ngsi-ld:ContextSourceRegistration:ack-origin",
+        "type": "ContextSourceRegistration",
+        "information": [{"entities": [{"type": "Vehicle"}]}],
+        "operations": ["federationOps"],
+        "endpoint": format!("http://127.0.0.1:{remote_port}"),
+    });
+    let (status, _) = send(
+        &st,
+        "POST",
+        "/ngsi-ld/v1/csourceRegistrations",
+        Some(reg.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // a SECOND, slow context source holding the brandName part
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let slow_addr = listener.local_addr().expect("addr");
+    let app = axum::Router::new().route(
+        "/ngsi-ld/v1/entities/{id}",
+        axum::routing::get(
+            |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                axum::Json(json!({"id": id, "type": "Vehicle",
+                "brandName": {"type": "Property", "value": "Tesla"}}))
+            },
+        ),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    let reg2 = json!({
+        "id": "urn:ngsi-ld:ContextSourceRegistration:ack-slow",
+        "type": "ContextSourceRegistration",
+        "information": [{"entities": [{"type": "Vehicle"}]}],
+        "operations": ["retrieveEntity"],
+        "endpoint": format!("http://{slow_addr}"),
+    });
+    let (status, _) = send(
+        &st,
+        "POST",
+        "/ngsi-ld/v1/csourceRegistrations",
+        Some(reg2.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (orig_port, orig_seen) = recording_mock();
+    let sub = json!({
+        "id": "urn:ngsi-ld:Subscription:ds-split-ack",
+        "type": "Subscription",
+        "entities": [{"type": "Vehicle"}],
+        "q": "brandName==\"Tesla\"",
+        "splitEntities": true,
+        "notification": {"endpoint": {"uri": format!("http://127.0.0.1:{orig_port}/notify")}},
+    });
+    let (status, body) = send(
+        &st,
+        "POST",
+        "/ngsi-ld/v1/subscriptions",
+        Some(sub.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    wait_for("the forwarded remote subscription", || {
+        remote_seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .any(|r| r.starts_with("POST /ngsi-ld/v1/subscriptions"))
+    })
+    .await;
+    let remote_id = {
+        let seen = remote_seen.lock().expect("seen");
+        let r = seen
+            .iter()
+            .find(|r| r.starts_with("POST /ngsi-ld/v1/subscriptions"))
+            .expect("post")
+            .clone();
+        let v: Value = serde_json::from_str(r.split("\n\n").nth(1).expect("body")).expect("json");
+        v["id"].as_str().expect("remote id").to_owned()
+    };
+    let inbound = json!({
+        "type": "Notification",
+        "subscriptionId": remote_id,
+        "data": [{"id": "urn:ngsi-ld:Vehicle:ack1", "type": "Vehicle",
+                  "speed": {"type": "Property", "value": 99}}],
+    });
+    let started = std::time::Instant::now();
+    let (status, _) = send(
+        &st,
+        "POST",
+        "/ex/v1/remote-notify",
+        Some(inbound.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(2_000),
+        "the source waited {:?} for the merge",
+        started.elapsed()
+    );
+    wait_for("the merged notification at the original subscriber", || {
+        orig_seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .any(|r| r.contains("urn:ngsi-ld:Vehicle:ack1") && r.contains("Tesla"))
+    })
+    .await;
 }

@@ -13,19 +13,19 @@
     "e2e": "npm run build && node e2e/smoke.mjs"
   },
   "dependencies": {
-    "@xyflow/react": "^12",
+    "@xyflow/react": "^13",
     "react": "^19",
     "react-dom": "^19",
-    "swagger-ui-dist": "^5.33.3"
+    "swagger-ui-dist": "^5.34.1"
   },
   "devDependencies": {
-    "@testing-library/jest-dom": "^7",
+    "@testing-library/jest-dom": "^8",
     "@testing-library/react": "^16",
-    "@vitejs/plugin-react": "^6.1.2",
+    "@vitejs/plugin-react": "^6.2.1",
     "axe-core": "^4.14.0",
-    "jsdom": "^30.1.3",
-    "playwright-core": "^1.64",
-    "vite": "^8.3.4",
-    "vitest": "^5.0.5"
+    "jsdom": "^31.0.0",
+    "playwright-core": "^1.65",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.0"
   }
 }

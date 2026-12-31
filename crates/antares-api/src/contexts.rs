@@ -23,68 +23,33 @@ use crate::negotiate::CleanParams;
 
 /// Base URL under which this broker publishes its own @context entries
 /// (5.13.2.4 locally unique URI, 5.13.3.5 `URL`). The address is the
-/// broker's, so it comes from ITS configuration — ANTARES_PUBLIC_URL, the
-/// same value peers are handed as the 5.8.1.4 notification endpoint. The
-/// request's `Host` header is client input and only the fallback for a
-/// deployment that configures nothing.
-pub(crate) fn base_url(headers: &HeaderMap) -> String {
-    context_base(std::env::var("ANTARES_PUBLIC_URL").ok().as_deref(), headers)
+/// broker's, so it comes from ITS configuration — `AppState::public_url`,
+/// the same value peers are handed as the 5.8.1.4 notification endpoint
+/// (`ANTARES_PUBLIC_URL`, else `http://{host_alias}:{port}`). The request's
+/// `Host` header is client input and never names a stored URL.
+pub(crate) fn base_url(st: &AppState) -> String {
+    format!("{}/ngsi-ld/v1/jsonldContexts", public_base(st))
 }
 
 /// The URL this broker is reached at, with no trailing slash, for a
 /// document that names the broker's own resources by absolute URL (an
-/// context URL): `ANTARES_PUBLIC_URL`, else `http://{Host}` of the
-/// request, the same fallback as the JSON-LD context URL.
+/// context URL): the state's `public_url`, the same base as the JSON-LD
+/// context URL.
 ///
-/// ```
-/// let headers = axum::http::HeaderMap::new();
-/// assert!(antares_api::public_base(&headers).starts_with("http"));
-/// ```
 #[must_use]
-pub fn public_base(headers: &HeaderMap) -> String {
-    broker_base(std::env::var("ANTARES_PUBLIC_URL").ok().as_deref(), headers)
+pub fn public_base(st: &AppState) -> String {
+    st.public_url.trim_end_matches('/').to_owned()
 }
 
-fn broker_base(configured: Option<&str>, headers: &HeaderMap) -> String {
-    match configured.map(str::trim).filter(|u| !u.is_empty()) {
-        Some(url) => url.trim_end_matches('/').to_owned(),
-        None => {
-            let host = headers
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("localhost:9090");
-            format!("http://{host}")
-        }
-    }
-}
-
-fn context_base(configured: Option<&str>, headers: &HeaderMap) -> String {
-    format!(
-        "{}/ngsi-ld/v1/jsonldContexts",
-        broker_base(configured, headers)
-    )
-}
-
-/// Validate the `details` query param: absent | true | false (053_05 sends
-/// `True`); anything else is 400 (052_04_02).
-fn details_param(params: &HashMap<String, String>) -> Result<bool, NgsiError> {
-    match params.get("details").map(|s| s.to_ascii_lowercase()) {
+/// Validate a boolean query param (`details`, `reload`): absent | true |
+/// false, any case (053_05 sends `True`); anything else is 400 (052_04_02).
+fn bool_param(params: &HashMap<String, String>, name: &str) -> Result<bool, NgsiError> {
+    match params.get(name).map(|s| s.to_ascii_lowercase()) {
         None => Ok(false),
         Some(v) if v == "true" => Ok(true),
         Some(v) if v == "false" => Ok(false),
         Some(v) => Err(NgsiError::BadRequestData(format!(
-            "invalid details value {v:?}"
-        ))),
-    }
-}
-
-fn reload_param(params: &HashMap<String, String>) -> Result<bool, NgsiError> {
-    match params.get("reload").map(|s| s.to_ascii_lowercase()) {
-        None => Ok(false),
-        Some(v) if v == "true" => Ok(true),
-        Some(v) if v == "false" => Ok(false),
-        Some(v) => Err(NgsiError::BadRequestData(format!(
-            "invalid reload value {v:?}"
+            "invalid {name} value {v:?}"
         ))),
     }
 }
@@ -186,10 +151,7 @@ pub async fn purge_tenant(st: &AppState, tenant: &TenantId) -> Result<(), NgsiEr
     Ok(())
 }
 
-/// Most ImplicitlyCreated @contexts one Tenant may hold. A read with an inline
-/// @context writes one row per DISTINCT @context, so a caller who may only
-/// read could otherwise grow the store without bound by varying it.
-const MAX_IMPLICIT_CONTEXTS: usize = 1_000;
+use crate::bounds::MAX_IMPLICIT_CONTEXTS;
 
 /// 6.3.6: an "application/json" response "shall include a Link to the
 /// associated JSON-LD @context", and a Link carries a URL. An inline @context
@@ -202,7 +164,6 @@ const MAX_IMPLICIT_CONTEXTS: usize = 1_000;
 pub(crate) async fn linkable(
     st: &AppState,
     tenant: &TenantId,
-    headers: &HeaderMap,
     ctx: &Arc<Context>,
     accept: Accept,
 ) -> ApiResult<Arc<Context>> {
@@ -216,8 +177,13 @@ pub(crate) async fn linkable(
     }
     let body = serde_json::to_vec(&ctx.source)
         .map_err(|e| NgsiError::InternalError(format!("@context not serializable: {e}")))?;
+    // The base is part of the address, so a row written under another
+    // configured base is never handed out under this one.
+    let base = base_url(st);
     let mut h = Sha256::new();
     h.update(tenant.as_str().as_bytes());
+    h.update([0]);
+    h.update(base.as_bytes());
     h.update([0]);
     h.update(&body);
     let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -245,7 +211,7 @@ pub(crate) async fn linkable(
                 );
                 None
             } else {
-                let url = format!("{}/{local_id}", base_url(headers));
+                let url = format!("{base}/{local_id}");
                 st.store
                     .context_put(
                         Some(tenant),
@@ -320,8 +286,7 @@ async fn find_entry(st: &AppState, tenant: &TenantId, id: &str) -> ApiResult<Opt
 /// name (a view showing every name hides no term, rule 12), and not to
 /// a caller the engine narrows (`policy::NAME_READS`), since one may define a
 /// term for an Attribute that caller may not see.
-fn shows_stored(st: &AppState, narrowing: &crate::policy::Filter) -> bool {
-    let _ = st;
+fn shows_stored(narrowing: &crate::policy::Filter) -> bool {
     narrowing.is_empty()
 }
 
@@ -375,7 +340,7 @@ pub async fn add_context(
         }
         // 5.13.2.4: "a locally unique identifier (URI)"
         let local_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-        let url = format!("{}/{local_id}", base_url(&headers));
+        let url = format!("{}/{local_id}", base_url(&st));
         let doc = json!({
             "url": url,
             "localId": local_id,
@@ -421,7 +386,7 @@ pub async fn list_contexts(
         check_params(&params, &["kind", "details", "local"])?;
         let narrowing = gate!(st, &tenant, &headers, "5.13.3").await?;
 
-        let details = details_param(&params)?;
+        let details = bool_param(&params, "details")?;
         let kind_filter = params.get("kind");
         if let Some(k) = kind_filter {
             if !["Hosted", "Cached", "ImplicitlyCreated"].contains(&k.as_str()) {
@@ -441,7 +406,7 @@ pub async fn list_contexts(
         // a term for an Attribute a view hides, so through a view that hides
         // a name the list is the core @context alone (the pinned entries
         // below). The same for a caller the engine narrows.
-        let stored = if !shows_stored(&st, &narrowing) {
+        let stored = if !shows_stored(&narrowing) {
             Vec::new()
         } else {
             st.store.context_list_meta(Some(&tenant)).await?
@@ -534,7 +499,7 @@ pub async fn serve_context(
         let tenant = tenant_from(&headers)?;
         check_params(&params, &["details", "local", "core"])?;
         let narrowing = gate!(st, &tenant, &headers, "5.13.4", ids: &[&id]).await?;
-        let details = details_param(&params)?;
+        let details = bool_param(&params, "details")?;
         // TS 104 175 13.4.4: `core` with `details` is a BadRequest, and so is
         // a `core` that names no NGSI-LD version this build has a core for
         let core = match params.get("core") {
@@ -549,7 +514,7 @@ pub async fn serve_context(
         let entry = match find_entry(&st, &tenant, &id).await? {
             // a stored @context the list hides from this caller is as absent
             // here, under a view and under a narrowing engine
-            Some(CtxEntry::Stored(_)) if !shows_stored(&st, &narrowing) => None,
+            Some(CtxEntry::Stored(_)) if !shows_stored(&narrowing) => None,
             entry => entry,
         }
         .ok_or_else(|| NgsiError::ResourceNotFound(format!("@context {id} not found")))?;
@@ -655,7 +620,7 @@ pub async fn delete_context(
         check_params(&params, &["reload", "local"])?;
         gate!(st, &tenant, &headers, "5.13.5", ids: &[&id]).await?;
 
-        let reload = reload_param(&params)?;
+        let reload = bool_param(&params, "reload")?;
         // an unknown id is 404 before any reload bullet (5.13.5.4, 051_04_01)
         let Some(entry) = find_entry(&st, &tenant, &id).await? else {
             return Err(NgsiError::ResourceNotFound(format!("@context {id} not found")).into());
@@ -722,6 +687,63 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "attacker.example".parse().expect("host"));
         h
+    }
+
+    /// 6.3.6 / 5.13.1: the URL of an ImplicitlyCreated @context names the
+    /// broker's configured base whatever Host the request carried, so a
+    /// forged Host never reaches a stored URL or another caller's Link.
+    #[tokio::test]
+    async fn an_implicit_context_url_never_carries_the_requests_host() {
+        let mut st = AppState::new("me".into());
+        st.public_url = "https://broker.example/".into();
+        let tenant = TenantId::new("alpha").expect("tenant");
+        let mut inline = Context::clone(&st.loader.core());
+        inline.source =
+            json!([{"speed": "https://example.org/speed"}, antares_jsonld::CORE_CONTEXT]);
+        let inline = Arc::new(inline);
+        let first = linkable(&st, &tenant, &inline, Accept::Json)
+            .await
+            .expect("first");
+        let url = first.source.as_str().expect("a URL");
+        assert!(
+            url.starts_with("https://broker.example/ngsi-ld/v1/jsonldContexts/"),
+            "{url}"
+        );
+        let again = linkable(&st, &tenant, &inline, Accept::Json)
+            .await
+            .expect("again");
+        assert_eq!(again.source, first.source, "one row behind one URL");
+        // a Hosted @context added under a forged Host is stored under the
+        // configured base as well
+        let mut headers = forged_host();
+        headers.insert("NGSILD-Tenant", "alpha".parse().expect("tenant header"));
+        let resp = add_context(
+            State(st.clone()),
+            CleanParams(HashMap::new()),
+            headers,
+            Bytes::from(r#"{"@context":{"speed":"https://example.org/speed"}}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let location = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("Location")
+            .to_owned();
+        let local_id = location.rsplit('/').next().expect("id");
+        let row = st
+            .store
+            .context_get(Some(&tenant), local_id)
+            .await
+            .expect("store")
+            .expect("row");
+        let url = row["url"].as_str().expect("url");
+        assert!(
+            url.starts_with("https://broker.example/ngsi-ld/v1/jsonldContexts/"),
+            "{url}"
+        );
+        assert!(!url.contains("attacker.example"), "{url}");
     }
 
     fn hosted_row(url: &str, local_id: &str, owner: &TenantId) -> Value {
@@ -908,7 +930,7 @@ mod tests {
             antares_model::EntityId::new(&local_id).is_ok(),
             "{local_id} is a URI"
         );
-        let url = Value::String(format!("{}/{local_id}", base_url(&headers)));
+        let url = Value::String(format!("{}/{local_id}", base_url(&st)));
 
         let ctx = st
             .loader
@@ -1049,24 +1071,17 @@ mod tests {
     /// TLS deployment is not stuck advertising `http`.
     #[test]
     fn published_context_url_comes_from_configuration_not_the_host_header() {
+        let mut st = AppState::new("antares-ctx-base".into());
+        st.public_url = "https://broker.example/".into();
         assert_eq!(
-            context_base(Some("https://broker.example"), &forged_host()),
-            "https://broker.example/ngsi-ld/v1/jsonldContexts"
+            base_url(&st),
+            "https://broker.example/ngsi-ld/v1/jsonldContexts",
+            "a configured value with a trailing slash must not double it"
         );
-        // a configured value with a trailing slash must not double it
+        st.public_url = "http://antares-ctx-base:9090".into();
         assert_eq!(
-            context_base(Some("https://broker.example/"), &forged_host()),
-            "https://broker.example/ngsi-ld/v1/jsonldContexts"
-        );
-        // nothing configured: today's Host-derived URL stays the fallback
-        assert_eq!(
-            context_base(None, &forged_host()),
-            "http://attacker.example/ngsi-ld/v1/jsonldContexts"
-        );
-        assert_eq!(
-            context_base(Some(""), &forged_host()),
-            "http://attacker.example/ngsi-ld/v1/jsonldContexts",
-            "an empty setting is no setting"
+            base_url(&st),
+            "http://antares-ctx-base:9090/ngsi-ld/v1/jsonldContexts"
         );
     }
 }

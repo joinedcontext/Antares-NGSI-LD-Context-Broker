@@ -232,7 +232,7 @@ async fn write_attrs(
         return local_resp
             .unwrap_or_else(|| Err(NgsiError::InternalError("no local result".into()).into()));
     }
-    let local_outcome = classify_local(&local_resp);
+    let local_outcome = classify_local(&local_resp, false);
     let query = fwd_query(params, &["options", "type"]);
     let fed_parts = crate::federation::fed_attr_parts(
         st,
@@ -306,8 +306,20 @@ async fn append_attrs_inner(
                     updated.push("scope".into());
                 }
             }
+            // 4.22: an Entity member; noOverwrite keeps the one stored
+            if let Some(v) = frag.get("expiresAt") {
+                if no_overwrite && target.contains_key("expiresAt") {
+                    not_updated.push((
+                        "expiresAt".into(),
+                        "expiresAt already set (noOverwrite)".into(),
+                    ));
+                } else {
+                    crate::entities::set_expires_at(target, v);
+                    updated.push("expiresAt".into());
+                }
+            }
             for (k, v) in frag {
-                if is_fragment_meta(k) {
+                if antares_model::is_meta(k) {
                     continue;
                 }
                 let mut incoming = v.clone();
@@ -372,8 +384,13 @@ async fn update_attrs_inner(
                     updated.push("scope".into());
                 }
             }
+            // 4.22: an Entity member, set or removed as merge sets it
+            if let Some(v) = frag.get("expiresAt") {
+                crate::entities::set_expires_at(target, v);
+                updated.push("expiresAt".into());
+            }
             for (k, v) in frag {
-                if is_fragment_meta(k) {
+                if antares_model::is_meta(k) {
                     continue;
                 }
                 let mut incoming = v.clone();
@@ -405,12 +422,6 @@ async fn update_attrs_inner(
         },
     )
     .await
-}
-
-/// The Entity Fragment members that are not Attributes: handled by the
-/// write itself (`id`, `type`, `scope`) or server-generated (4.8).
-fn is_fragment_meta(k: &str) -> bool {
-    matches!(k, "id" | "type" | "scope" | "createdAt" | "modifiedAt")
 }
 
 /// Shared federation plan for attribute writes: the matching non-aux
@@ -512,14 +523,15 @@ pub(crate) fn attr_iris_of(fragment: &Value) -> Vec<String> {
 
 /// Fold the buffered local response into a `LocalOutcome` without losing the
 /// ProblemDetails reason.
-fn classify_local(resp: &Option<ApiResult<Response>>) -> LocalOutcome {
+/// `held`: the Entity is here, so a 404 names the Attribute.
+fn classify_local(resp: &Option<ApiResult<Response>>, held: bool) -> LocalOutcome {
     match resp {
         None => LocalOutcome::Skipped,
         Some(Ok(_)) => LocalOutcome::Ok,
         Some(Err(ApiError::Ngsi(e))) => {
             let pd = e.to_problem_details();
             if pd.status == 404 {
-                LocalOutcome::NotFound(pd.detail)
+                LocalOutcome::NotFound(pd.detail, held)
             } else {
                 LocalOutcome::Failed(pd.detail)
             }
@@ -532,8 +544,9 @@ fn classify_local(resp: &Option<ApiResult<Response>>) -> LocalOutcome {
 enum LocalOutcome {
     /// proxies cover every touched attribute — no local write attempted
     Skipped,
-    /// entity (or the addressed attribute) unknown locally
-    NotFound(String),
+    /// entity unknown locally, or (`true`) held without the addressed
+    /// attribute
+    NotFound(String, bool),
     /// local write failed for another reason
     Failed(String),
     Ok,
@@ -555,13 +568,10 @@ fn combine_attr_parts(
     regs: &[crate::federation::FedReg],
     fed_parts: &[crate::federation::Part],
 ) -> Response {
-    match &local {
-        LocalOutcome::NotFound(d) | LocalOutcome::Failed(d) => {
-            for a in local_iris {
-                not_updated.push((a.clone(), d.clone(), None));
-            }
+    if let LocalOutcome::Failed(d) = &local {
+        for a in local_iris {
+            not_updated.push((a.clone(), d.clone(), None));
         }
-        _ => {}
     }
     let mut any_fed_ok = false;
     for (reg, part) in regs.iter().zip(fed_parts) {
@@ -605,6 +615,14 @@ fn combine_attr_parts(
             }
         }
     }
+    // An Entity this broker does not hold is no failure of an Attribute a
+    // source wrote: a matching registration is enough (TS 104 175 10.2.3.4).
+    // One held here without the Attribute is a partial success (10.2.11.4).
+    if let LocalOutcome::NotFound(d, held) = &local {
+        for a in local_iris.iter().filter(|a| *held || !updated.contains(a)) {
+            not_updated.push((a.clone(), d.clone(), None));
+        }
+    }
     // 6.3.17: "In the case of an exclusive or redirect registration, where
     // all of the data is held outside of the Context Broker and held in a
     // single registered source ... 508 Loop Detected" — a proxy part's loop
@@ -620,8 +638,8 @@ fn combine_attr_parts(
         return crate::federation::loop_508(tenant);
     }
     // nothing was found anywhere → 404 ProblemDetails (6.6/6.7 tables)
-    if matches!(&local, LocalOutcome::NotFound(_)) && !any_fed_ok && updated.is_empty() {
-        if let LocalOutcome::NotFound(d) = local {
+    if matches!(&local, LocalOutcome::NotFound(..)) && !any_fed_ok && updated.is_empty() {
+        if let LocalOutcome::NotFound(d, _) = local {
             return ApiError::from(NgsiError::ResourceNotFound(d)).into_response();
         }
     }
@@ -633,17 +651,10 @@ fn combine_attr_parts(
         && !any_fed_ok
         && fed_parts.iter().any(|p| p.conflict)
     {
-        let mut resp = (
-            axum::http::StatusCode::CONFLICT,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            axum::Json(serde_json::json!({
-                "type": "https://uri.etsi.org/ngsi-ld/errors/Conflict",
-                "title": "Conflict",
-                "detail": "registration does not accept the operation",
-                "status": 409,
-            })),
-        )
-            .into_response();
+        let mut resp = ApiError::from(NgsiError::Conflict(
+            "registration does not accept the operation".into(),
+        ))
+        .into_response();
         crate::negotiate::echo_tenant(tenant, &mut resp);
         return resp;
     }
@@ -714,11 +725,12 @@ fn combine_single_attr(
     tenant: &antares_model::TenantId,
     attr_iri: &str,
     local_covered: bool,
+    held: bool,
     local_resp: &Option<ApiResult<Response>>,
     regs: &[crate::federation::FedReg],
     fed_parts: &[crate::federation::Part],
 ) -> Response {
-    let local_outcome = classify_local(local_resp);
+    let local_outcome = classify_local(local_resp, held);
     let all_attr_iris = vec![attr_iri.to_owned()];
     let local_iris = if local_covered {
         Vec::new()
@@ -847,6 +859,7 @@ async fn partial_update_inner(
     let obj = parsed.object(NgsiError::BadRequestData(
         "fragment must be a JSON object".into(),
     ))?;
+    let obj = unwrapped(obj, attr, &parsed.ctx);
     let frag_inst = antares_jsonld::expand_attr_fragment(obj, &parsed.ctx)?;
     // 5.6.4.4: "Apply term expansion as mandated by clause 5.5.7, so that
     // the fully qualified name (URI) associated to the target Attribute is
@@ -887,6 +900,7 @@ async fn partial_update_inner(
     let is_deletion = antares_jsonld::is_deletion_instance(&frag_inst);
     let ts = now_iso();
     let mut found = false;
+    let mut held = false;
     let local_resp: Option<ApiResult<Response>> = if local_covered {
         None
     } else {
@@ -955,6 +969,7 @@ async fn partial_update_inner(
                 Ok::<(), NgsiError>(())
             })
             .await?;
+        held = matches!(res, Some(Ok(())));
         Some(single_attr_local(res, found, id, attr, &tenant))
     };
     if regs.is_empty() {
@@ -985,10 +1000,32 @@ async fn partial_update_inner(
         &tenant,
         &attr_iri,
         local_covered,
+        held,
         &local_resp,
         &regs,
         &fed_parts,
     ))
+}
+
+/// The Attribute of a fragment that names its target again,
+/// `{"speed": {"type": "Property", "value": 99}}` sent to `/attrs/speed`
+/// (ETSI D005_02_inc): what the member holds is the fragment. Only a lone
+/// member (`@context` apart) that is a typed Attribute is read so; every
+/// other body is the fragment itself.
+fn unwrapped<'a>(
+    obj: &'a Map<String, Value>,
+    attr: &str,
+    ctx: &antares_jsonld::Context,
+) -> &'a Map<String, Value> {
+    let mut members = obj.iter().filter(|(k, _)| *k != "@context");
+    match (members.next(), members.next()) {
+        (Some((k, Value::Object(inner))), None)
+            if inner.contains_key("type") && ctx.expand_key(k) == ctx.expand_key(attr) =>
+        {
+            inner
+        }
+        _ => obj,
+    }
 }
 
 fn without_context_map(o: &Map<String, Value>) -> Map<String, Value> {
@@ -1070,6 +1107,7 @@ pub async fn replace_attr(
         let local_covered = proxies_cover_all(&regs, std::slice::from_ref(&attr_iri));
         let ts = now_iso();
         let mut found = false;
+        let mut held = false;
         let local_resp: Option<ApiResult<Response>> = if local_covered {
             None
         } else {
@@ -1093,14 +1131,16 @@ pub async fn replace_attr(
                         }) {
                             found = true;
                             let created = slot.get("createdAt").cloned();
-                            let mut ni = new_inst.clone();
-                            if let Some(o) = ni.as_object_mut() {
-                                if let Some(c) = created {
-                                    o.insert("createdAt".into(), c);
-                                } else {
-                                    o.insert("createdAt".into(), Value::String(ts.clone()));
-                                }
-                                o.insert("modifiedAt".into(), Value::String(ts.clone()));
+                            // stamped as every write stamps an instance, its
+                            // sub-Attributes included
+                            let mut stamped = Value::Array(vec![new_inst.clone()]);
+                            crate::stamp::stamp_instances(&mut stamped, &ts);
+                            let mut ni = match stamped {
+                                Value::Array(mut one) => one.pop().unwrap_or(Value::Null),
+                                other => other,
+                            };
+                            if let (Some(o), Some(c)) = (ni.as_object_mut(), created) {
+                                o.insert("createdAt".into(), c);
                             }
                             *slot = ni;
                         }
@@ -1111,6 +1151,7 @@ pub async fn replace_attr(
                     Ok::<(), NgsiError>(())
                 })
                 .await?;
+            held = matches!(res, Some(Ok(())));
             Some(single_attr_local(res, found, &id, &attr, &tenant))
         };
         if regs.is_empty() {
@@ -1141,6 +1182,7 @@ pub async fn replace_attr(
             &tenant,
             &attr_iri,
             local_covered,
+            held,
             &local_resp,
             &regs,
             &fed_parts,
@@ -1180,6 +1222,17 @@ async fn set_attr_value_inner(
     antares_model::EntityId::new(id)?;
     check_attr_name(attr)?;
     check_params(params, &["datasetId", "observedAt", "local", "type"])?;
+    // 6.3.4: the body is application/json or application/ld+json, as on
+    // every other write; an absent header reads as JSON (039_05)
+    match crate::negotiate::content_type(headers)?.as_str() {
+        "application/json" | "application/ld+json" => {}
+        "" if !headers.contains_key(axum::http::header::CONTENT_TYPE) => {}
+        _ => {
+            return Err(ApiError::Bare(
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ))
+        }
+    }
     let ctx = request_context(&st.loader, headers).await?;
     let attr_iri = antares_jsonld::expand_attr_name(attr, &ctx)?;
     if attr == "scope" || attr_iri == SCOPE_IRI {
@@ -1235,6 +1288,7 @@ async fn set_attr_value_inner(
     let local_covered = proxies_cover_all(&regs, std::slice::from_ref(&attr_iri));
     let ts = now_iso();
     let mut found = false;
+    let mut held = false;
     let local_resp: Option<ApiResult<Response>> = if local_covered {
         None
     } else {
@@ -1270,6 +1324,7 @@ async fn set_attr_value_inner(
                 Ok::<(), NgsiError>(())
             })
             .await?;
+        held = matches!(res, Some(Ok(())));
         Some(single_attr_local(res, found, id, attr, &tenant))
     };
     if regs.is_empty() {
@@ -1300,6 +1355,7 @@ async fn set_attr_value_inner(
         &tenant,
         &attr_iri,
         local_covered,
+        held,
         &local_resp,
         &regs,
         &fed_parts,
@@ -1349,15 +1405,7 @@ fn with_value(
     observed: Option<&str>,
 ) -> Result<Value, NgsiError> {
     let ty = si.get("type").and_then(Value::as_str).unwrap_or("Property");
-    let member = match ty {
-        "Relationship" => "object",
-        "LanguageProperty" => "languageMap",
-        "JsonProperty" => "json",
-        "VocabProperty" => "vocab",
-        "ListProperty" => "valueList",
-        "ListRelationship" => "objectList",
-        _ => "value",
-    };
+    let member = crate::repr::value_member(ty);
     let mut wrapper = Map::new();
     wrapper.insert(
         attr.to_owned(),
@@ -1453,6 +1501,7 @@ async fn delete_attr_inner(
     let local_covered = proxies_cover_all(&regs, std::slice::from_ref(&attr_iri));
     let ts = now_iso();
     let mut found = false;
+    let mut held = false;
     let local_resp: Option<ApiResult<Response>> = if local_covered {
         None
     } else {
@@ -1505,6 +1554,7 @@ async fn delete_attr_inner(
         // so an Entity held only temporally, an Attribute already deleted and
         // a refused delete (the type selector did not match) write nothing
         // and leave the history untouched.
+        held = matches!(res, Some(Ok(())));
         Some(single_attr_local(res, found, id, attr, &tenant))
     };
     if regs.is_empty() {
@@ -1536,6 +1586,7 @@ async fn delete_attr_inner(
         &tenant,
         &attr_iri,
         local_covered,
+        held,
         &local_resp,
         &regs,
         &fed_parts,
@@ -2382,12 +2433,37 @@ mod update_result_tests {
             &tenant,
             std::slice::from_ref(&speed),
             std::slice::from_ref(&speed),
-            LocalOutcome::NotFound("entity urn:x not found".into()),
+            LocalOutcome::NotFound("entity urn:x not found".into(), false),
             Vec::new(),
             Vec::new(),
             &regs,
             &bad_parts,
         );
         assert_eq!(resp.status().as_u16(), 404);
+    }
+}
+
+#[cfg(test)]
+mod wrapped_fragment {
+    use super::*;
+    use serde_json::json;
+
+    /// ETSI D005_02_inc: a fragment that names its own target is read as what
+    /// the member holds; a sub-Attribute update stays as it is.
+    #[test]
+    fn only_a_lone_member_named_as_the_target_is_unwrapped() {
+        let ctx = crate::repr::policy_context();
+        let read =
+            |v: Value| Value::Object(unwrapped(v.as_object().expect("o"), "speed", ctx).clone());
+        let inner = json!({"type": "Property", "value": 99});
+        assert_eq!(read(json!({"speed": inner, "@context": "http://c"})), inner);
+        for kept in [
+            json!({"value": 99}),
+            json!({"speed": {"value": 99}}),
+            json!({"source": {"type": "Property", "value": "x"}}),
+            json!({"speed": inner, "unitCode": "KMH"}),
+        ] {
+            assert_eq!(read(kept.clone()), kept);
+        }
     }
 }

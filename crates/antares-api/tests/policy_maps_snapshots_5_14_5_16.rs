@@ -30,6 +30,7 @@ use antares_api::policy::{
     Decision, DecisionFuture, Filter, NotifyDecision, Operation, PolicyEngine, Subject,
 };
 use antares_api::AppState;
+use antares_model::datetime::DateTimeExt;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
@@ -268,9 +269,8 @@ async fn another_component_may_still_extend_a_map_it_did_not_build() {
     let st = state(Decision::Allow);
     seed(&st).await;
     let mine = build_map(&st, "alice").await;
-    let later = (chrono::Utc::now() + chrono::Duration::seconds(600))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
+    // past the default lifetime the map was built with: an extension
+    let later = (time::OffsetDateTime::now_utc() + time::Duration::seconds(7200)).to_utc_millis();
 
     let (code, _, body) = call(
         &st,
@@ -282,6 +282,33 @@ async fn another_component_may_still_extend_a_map_it_did_not_build() {
     )
     .await;
     assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+
+    // extending is all it may do: moving the expiry into the past would
+    // delete a map only its creator may delete
+    let (code, _, body) = call(
+        &st,
+        "PATCH",
+        &format!("entityMaps/{mine}"),
+        Some("mallory"),
+        None,
+        Some(json!({"expiresAt": "2000-01-01T00:00:00Z"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+    let (code, _, body) = call(
+        &st,
+        "GET",
+        &format!("entityMaps/{mine}"),
+        Some("alice"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "the creator's map outlived a shortening: {body}"
+    );
 }
 
 /// Table 5.2.39-1/-2 lists every member an EntityMap has, and whose map it
@@ -380,7 +407,7 @@ async fn an_empty_filter_on_a_whole_tenant_operation_is_an_allow() {
             {"type": "Query", "entities": [{"type": "Vehicle"}]}]})),
     )
     .await;
-    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
 }
 
 /// 6.3.22 answers a request from a Snapshot's frozen copy by swapping the
@@ -404,7 +431,7 @@ async fn a_snapshot_scoped_read_is_judged_under_the_callers_tenant() {
                     "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})),
     )
     .await;
-    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
 
     let req = Request::builder()
         .method("GET")
@@ -446,7 +473,7 @@ async fn a_snapshot_records_its_creator_and_serves_it_to_nobody() {
                     "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})),
     )
     .await;
-    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
 
     let (code, _, doc) = call(
         &st,

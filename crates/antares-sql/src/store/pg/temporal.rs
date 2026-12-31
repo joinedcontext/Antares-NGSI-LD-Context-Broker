@@ -15,6 +15,7 @@ use antares_model::TenantId;
 use serde_json::Value;
 use sqlx::postgres::PgPool;
 use sqlx::Row;
+use time::format_description::well_known::Rfc3339;
 
 pub struct PgTemporalStore {
     pool: PgPool,
@@ -32,7 +33,7 @@ struct Keys {
     /// pod that started before a rolling deploy's migration sees it unset, so
     /// an unset value is read again on every write until it is set.
     /// A test store pins it with `PgTemporalStore::with_cutover`.
-    cutover: tokio::sync::OnceCell<Option<chrono::DateTime<chrono::Utc>>>,
+    cutover: tokio::sync::OnceCell<Option<time::OffsetDateTime>>,
     /// (Tenant, IRI) pairs a committed `iri_ids` row holds. A write sends the
     /// dictionary insert only for an IRI missing here, so a warm process
     /// sends no extra statement. An IRI this process inserted is added only
@@ -100,16 +101,15 @@ impl Keys {
     async fn cutover(
         &self,
         tx: &mut sqlx::PgConnection,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> {
+    ) -> Result<Option<time::OffsetDateTime>, sqlx::Error> {
         if let Some(at) = self.cutover.get() {
             return Ok(*at);
         }
-        let at = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
-            "SELECT at FROM history_cutover",
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map(Option::flatten)?;
+        let at =
+            sqlx::query_scalar::<_, Option<time::OffsetDateTime>>("SELECT at FROM history_cutover")
+                .fetch_optional(&mut *tx)
+                .await
+                .map(Option::flatten)?;
         if at.is_some() {
             // a racing writer may have set it first: both read the same row
             let _ = self.cutover.set(at);
@@ -220,6 +220,13 @@ use super::entity::types_scopes_stamps as extract;
 /// verbatim either way, exactly as the bridge kept it unpruned.
 const DOC_META: &[&str] = antares_model::ENTITY_META_KEYS;
 
+/// The meta an append leaves on a `temporal_entities` row that exists: the
+/// shell's (`EXCLUDED.meta`), but a stored `scope` that holds instances —
+/// its recorded history, which `push_scope` keeps in `meta` — stays.
+const KEPT_META: &str = "CASE WHEN jsonb_typeof(temporal_entities.meta->'scope'->0) = 'object'
+           THEN EXCLUDED.meta || jsonb_build_object('scope', temporal_entities.meta->'scope')
+           ELSE EXCLUDED.meta END";
+
 /// The meta-only document stored in `temporal_entities.meta`.
 fn meta_of(doc: &Value) -> Value {
     let mut m = serde_json::Map::new();
@@ -283,6 +290,12 @@ fn decompose(doc: &Value) -> Vec<Value> {
                     "created_at": ts("createdAt").unwrap_or_else(|| observed.clone()),
                     "modified_at": ts("modifiedAt").unwrap_or(observed),
                     "deleted_at": ts("deletedAt"),
+                    // 4.22: the reap's index key (migration 0030); a stamp
+                    // the parser cannot read stays NULL there, and the daily
+                    // scan of `data` reaps it
+                    "expires_at": ts("expiresAt")
+                        .and_then(|t| antares_model::datetime::parse(&t))
+                        .and_then(|t| t.format(&Rfc3339).ok()),
                     "data": data,
                     "provenance": provenance,
                 }));
@@ -381,11 +394,19 @@ fn unpack(doc: &mut Value) {
     }
 }
 
-/// `ANTARES_TEMPORAL_DEDUP=off` records a row per write again; anything else,
-/// or unset, records a new instance only (see [`unseen`]).
+/// `ANTARES_TEMPORAL_DEDUP=off` records a row per write again; on, or unset,
+/// records a new instance only (see [`unseen`]). Another spelling is refused
+/// when the pool connects ([`super::connect_with`]), before any write.
+pub(crate) fn temporal_dedup_setting(raw: Option<&str>) -> Result<bool, sqlx::Error> {
+    super::env_switch("ANTARES_TEMPORAL_DEDUP", raw, true)
+}
+
 fn temporal_dedup() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ANTARES_TEMPORAL_DEDUP").as_deref() != Ok("off"))
+    *ON.get_or_init(|| {
+        temporal_dedup_setting(std::env::var("ANTARES_TEMPORAL_DEDUP").ok().as_deref())
+            .unwrap_or(true)
+    })
 }
 
 /// An instance's stamps: two instances that differ only in these are the same
@@ -443,17 +464,14 @@ const NEWEST_REPEATS: &str = "COALESCE((
 /// that matches a row by its `observed_at`. The equality reaches
 /// the partition key only through a join, so a generic plan reads every
 /// weekly partition of the Entity; a bound parameter prunes them to the weeks
-/// the batch writes before the statement runs. A stamp chrono cannot read
+/// the batch writes before the statement runs. A stamp the parser cannot read
 /// leaves the range open, as the cast in the statement judges it.
 fn observed_range(rows: &[Value]) -> (String, String) {
-    let mut range: Option<(
-        chrono::DateTime<chrono::FixedOffset>,
-        chrono::DateTime<chrono::FixedOffset>,
-    )> = None;
+    let mut range: Option<(time::OffsetDateTime, time::OffsetDateTime)> = None;
     for r in rows {
         let Some(t) = r["observed_at"]
             .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(antares_model::datetime::parse)
         else {
             return ("-infinity".into(), "infinity".into());
         };
@@ -462,37 +480,70 @@ fn observed_range(rows: &[Value]) -> (String, String) {
             Some((lo, hi)) => (lo.min(t), hi.max(t)),
         });
     }
-    match range {
-        Some((lo, hi)) => (lo.to_rfc3339(), hi.to_rfc3339()),
-        None => ("-infinity".into(), "infinity".into()),
-    }
+    range
+        .and_then(|(lo, hi)| Some((lo.format(&Rfc3339).ok()?, hi.format(&Rfc3339).ok()?)))
+        .unwrap_or_else(|| ("-infinity".into(), "infinity".into()))
 }
 
-/// The rows of one append that are new observations: of rows equal
-/// but for their stamps, the first, and of rows with an `observedAt`, one per
-/// (attribute, datasetId, observedAt). What the table already holds is
-/// `insert_rows`'s to compare.
+/// The rows of one append that are new observations: of rows with an
+/// `observedAt`, one per (attribute, datasetId, observedAt), the last one
+/// (as a later request's row replaces the stored one in place), and of rows
+/// without, each one that differs but for its stamps from the row kept
+/// before it in its (attribute, datasetId) — the rule NEWEST_REPEATS applies
+/// against the table, so a value that comes back after another is recorded.
+/// A row kept after another of its series is marked `follows`: its
+/// predecessor is that row, never the table's newest, and `insert_rows`
+/// holds only a series' first row against what the table already holds.
 fn unseen(rows: Vec<Value>) -> Vec<Value> {
-    let mut seen = std::collections::HashSet::new();
+    let field = |r: &Value, k: &str| r.get(k).cloned().unwrap_or(Value::Null);
+    let series_of = |r: &Value| {
+        (
+            field(r, "attr_id").to_string(),
+            field(r, "dataset_id").to_string(),
+        )
+    };
+    let observed_key = |r: &Value| {
+        r.get("data")
+            .and_then(|d| d.get("observedAt"))
+            .is_some()
+            .then(|| (series_of(r), field(r, "observed_at").to_string()))
+    };
+    // the position of the last row of each observed (series, instant)
+    let last_of: std::collections::HashMap<_, usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| observed_key(r).map(|k| (k, i)))
+        .collect();
+    let mut last: std::collections::HashMap<(String, String), Value> =
+        std::collections::HashMap::new();
     rows.into_iter()
-        .filter(|r| {
-            let data = &r["data"];
-            let what = if data.get("observedAt").is_some() {
-                r["observed_at"].clone()
-            } else {
-                let mut d = data.clone();
-                if let Some(o) = d.as_object_mut() {
-                    for k in ["instanceId", "createdAt", "modifiedAt"] {
-                        o.remove(k);
+        .enumerate()
+        .filter_map(|(i, mut r)| {
+            let series = series_of(&r);
+            let mut d = field(&r, "data");
+            if let Some(o) = d.as_object_mut() {
+                for k in ["instanceId", "createdAt", "modifiedAt"] {
+                    o.remove(k);
+                }
+            }
+            match observed_key(&r) {
+                Some(k) => {
+                    if last_of.get(&k) != Some(&i) {
+                        return None;
                     }
                 }
-                d
-            };
-            seen.insert((
-                r["attr_id"].to_string(),
-                r["dataset_id"].to_string(),
-                what.to_string(),
-            ))
+                None => {
+                    if last.get(&series) == Some(&d) {
+                        return None;
+                    }
+                }
+            }
+            if last.insert(series, d).is_some() {
+                if let Some(o) = r.as_object_mut() {
+                    o.insert("follows".into(), Value::Bool(true));
+                }
+            }
+            Some(r)
         })
         .collect()
 }
@@ -545,7 +596,7 @@ async fn insert_rows(
         .iter()
         .filter(|r| !utc_observed(&r["data"]))
         .filter_map(|r| r["observed_at"].as_str())
-        .filter_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .filter_map(antares_model::datetime::parse)
         .max();
     let (keyed, text): (Vec<Value>, Vec<Value>) = if short {
         (rows, Vec::new())
@@ -610,20 +661,19 @@ fn utc_observed(data: &Value) -> bool {
         // spelling of the separator orders with the rest
         .filter(|t| t.ends_with('Z') && t.as_bytes().get(10) == Some(&b'T'))
         .is_some_and(|t| {
-            chrono::DateTime::parse_from_rfc3339(&antares_store::filter::canonical_datetime(t))
-                .is_ok()
+            antares_model::datetime::parse(&antares_store::filter::canonical_datetime(t)).is_some()
         })
 }
 
-/// Whether row `r` is observed at or after `cutover`. A stamp chrono cannot
+/// Whether row `r` is observed at or after `cutover`. A stamp the parser cannot
 /// read stays in the text shape, where its cast judges it as before.
-fn is_keyed(r: &Value, cutover: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+fn is_keyed(r: &Value, cutover: Option<time::OffsetDateTime>) -> bool {
     let Some(cut) = cutover else {
         return false;
     };
     r["observed_at"]
         .as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(antares_model::datetime::parse)
         .is_some_and(|t| t >= cut)
 }
 
@@ -672,9 +722,10 @@ async fn insert_text(
     // `dedup` the same (attribute, datasetId, observedAt).
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO attr_versions
-           (tenant_id, entity_id, attr_id, instance_id, dataset_id, observed_at, version, data, provenance)
+           (tenant_id, entity_id, attr_id, instance_id, dataset_id, observed_at, version, data, provenance,
+            expires_at)
          SELECT x.tenant_id, x.entity_id, x.attr_id, x.instance_id, x.dataset_id, x.observed_at,
-                x.version, {x_data}, x.provenance
+                x.version, {x_data}, x.provenance, x.expires_at
          FROM jsonb_array_elements($3::jsonb) AS e
          JOIN attr_instances x ON x.tenant_id = $1 AND x.entity_id = $2
            AND x.attr_id = e->>'attr_id' AND x.observed_at = (e->>'observed_at')::timestamptz
@@ -701,7 +752,8 @@ async fn insert_text(
              SET data = (e->'data') - 'instanceId',
                  version = x.version + 1, provenance = {CORRECTED},
                  modified_at = (e->>'modified_at')::timestamptz,
-                 deleted_at = (e->>'deleted_at')::timestamptz, geo_value = {GEO_VALUE}
+                 deleted_at = (e->>'deleted_at')::timestamptz, geo_value = {GEO_VALUE},
+                 expires_at = (e->>'expires_at')::timestamptz
              FROM jsonb_array_elements($3::jsonb) AS e
              WHERE x.tenant_id = $1 AND x.entity_id = $2 AND e->'data' ? 'observedAt' AND {same}
                AND x.observed_at = (e->>'observed_at')::timestamptz
@@ -718,18 +770,21 @@ async fn insert_text(
     }
     // `$4` off: today's row per write. On: a row with an observedAt already
     // stored, or without one equal to the newest stored instance, is no new
-    // observation. Both probes ride (tenant_id, entity_id, attr_id, observed_at, …)
+    // observation; a row that `follows` another of the batch was compared
+    // with that one by `unseen`. Both probes ride
+    // (tenant_id, entity_id, attr_id, observed_at, …)
     // and read one row: the second is NEWEST_REPEATS, never a scan of the
     // attribute's whole history (that scan cost ~90 ms a station at a
     // month of history, and a minute's batch of 2,063 stations recorded nothing).
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO attr_instances
            (tenant_id, entity_id, attr_id, instance_id, dataset_id, observed_at,
-            created_at, modified_at, deleted_at, data, geo_value, provenance)
+            created_at, modified_at, deleted_at, data, geo_value, provenance, expires_at)
          SELECT $1, $2, e->>'attr_id', e->>'instance_id', e->>'dataset_id',
                 (e->>'observed_at')::timestamptz, (e->>'created_at')::timestamptz,
                 (e->>'modified_at')::timestamptz, (e->>'deleted_at')::timestamptz,
-                e->'data', {GEO_VALUE}, NULLIF(e->'provenance', 'null'::jsonb)
+                e->'data', {GEO_VALUE}, NULLIF(e->'provenance', 'null'::jsonb),
+                (e->>'expires_at')::timestamptz
          FROM jsonb_array_elements($3::jsonb) AS e
          WHERE NOT $4 OR NOT CASE
            WHEN e->'data' ? 'observedAt' THEN EXISTS (
@@ -737,13 +792,14 @@ async fn insert_text(
              WHERE x.tenant_id = $1 AND x.entity_id = $2 AND {same}
                AND x.observed_at = (e->>'observed_at')::timestamptz
                AND x.observed_at BETWEEN $5::timestamptz AND $6::timestamptz)
-           ELSE {NEWEST_REPEATS}
+           ELSE NOT (e ? 'follows') AND {NEWEST_REPEATS}
          END
          ON CONFLICT (tenant_id, entity_id, attr_id, instance_id, observed_at)
            DO UPDATE SET data = EXCLUDED.data, modified_at = EXCLUDED.modified_at,
                          dataset_id = EXCLUDED.dataset_id,
                          deleted_at = EXCLUDED.deleted_at,
                          geo_value = EXCLUDED.geo_value,
+                         expires_at = EXCLUDED.expires_at,
                          version = attr_instances.version + 1,
                          provenance = jsonb_set(COALESCE(EXCLUDED.provenance, '{{}}'::jsonb),
                                                 '{{operation}}', '\"correct\"')
@@ -790,9 +846,10 @@ async fn insert_keyed(
     // attr_versions keeps whole documents in the text shape
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO attr_versions
-           (tenant_id, entity_id, attr_id, instance_id, dataset_id, observed_at, version, data, provenance)
+           (tenant_id, entity_id, attr_id, instance_id, dataset_id, observed_at, version, data, provenance,
+            expires_at)
          SELECT x.tenant_id, x.entity_id, x.attr_id, x.instance_id, x.dataset_id, x.observed_at,
-                x.version, {x_data}, x.provenance
+                x.version, {x_data}, x.provenance, x.expires_at
          FROM jsonb_array_elements($3::jsonb) AS e
          CROSS JOIN LATERAL attr_rows_at($1, $2, e->>'attr_id') x
          WHERE x.observed_at = (e->>'observed_at')::timestamptz
@@ -823,7 +880,8 @@ async fn insert_keyed(
                                 ELSE '{{}}'::jsonb END,
                  version = x.version + 1, provenance = {CORRECTED},
                  modified_at = (e->>'modified_at')::timestamptz,
-                 deleted_at = (e->>'deleted_at')::timestamptz, geo_value = {GEO_VALUE}
+                 deleted_at = (e->>'deleted_at')::timestamptz, geo_value = {GEO_VALUE},
+                 expires_at = (e->>'expires_at')::timestamptz
              FROM jsonb_array_elements($3::jsonb) AS e
              WHERE x.tenant_id = $1 AND x.entity_no = iri_no($1, $2)
                AND e->'data' ? 'observedAt' AND {same}
@@ -842,12 +900,13 @@ async fn insert_keyed(
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO attr_rows
            (tenant_id, entity_no, attr_no, instance_no, dataset_id, observed_at,
-            created_at, modified_at, deleted_at, data, geo_value, provenance, short)
+            created_at, modified_at, deleted_at, data, geo_value, provenance, short, expires_at)
          SELECT $1, iri_no($1, $2), iri_no($1, e->>'attr_id'), (e->>'instance_no')::uuid,
                 e->>'dataset_id',
                 (e->>'observed_at')::timestamptz, (e->>'created_at')::timestamptz,
                 (e->>'modified_at')::timestamptz, (e->>'deleted_at')::timestamptz,
-                e->'data', {GEO_VALUE}, NULLIF(e->'provenance', 'null'::jsonb), $7
+                e->'data', {GEO_VALUE}, NULLIF(e->'provenance', 'null'::jsonb), $7,
+                (e->>'expires_at')::timestamptz
          FROM jsonb_array_elements($3::jsonb) AS e
          WHERE NOT $4 OR NOT CASE
            WHEN e->'data' ? 'observedAt' THEN EXISTS (
@@ -855,13 +914,14 @@ async fn insert_keyed(
              WHERE x.tenant_id = $1 AND x.entity_no = iri_no($1, $2) AND {same}
                AND x.observed_at = (e->>'observed_at')::timestamptz
                AND x.observed_at BETWEEN $5::timestamptz AND $6::timestamptz)
-           ELSE {NEWEST_REPEATS}
+           ELSE NOT (e ? 'follows') AND {NEWEST_REPEATS}
          END
          ON CONFLICT (tenant_id, entity_no, attr_no, observed_at, instance_no, short)
            DO UPDATE SET data = EXCLUDED.data, modified_at = EXCLUDED.modified_at,
                          dataset_id = EXCLUDED.dataset_id,
                          deleted_at = EXCLUDED.deleted_at,
                          geo_value = EXCLUDED.geo_value,
+                         expires_at = EXCLUDED.expires_at,
                          version = attr_rows.version + 1,
                          provenance = jsonb_set(COALESCE(EXCLUDED.provenance, '{{}}'::jsonb),
                                                 '{{operation}}', '\"correct\"')
@@ -978,7 +1038,9 @@ fn attr_object_expr(f: &TemporalFilter<'_>, first_bind: usize) -> Option<(String
 /// `OFFSET 0` keeps the instance read a parameterised index
 /// range per Attribute, which a hash join over the whole Entity would
 /// otherwise replace. The N-th newest takes the newest N of each parent,
-/// each arm limited itself so both read their btree backwards.
+/// each arm limited itself so both read their btree backwards, over the rows
+/// that carry observedAt only: the rank puts a row without it after every
+/// one with it (`NULLS LAST`), whatever its `observed_at` column says.
 const NEWEST_ROWS: &str = "(WITH RECURSIVE a(attr) AS (\
             SELECT min(x.attr_id) FROM attr_instances x \
             WHERE x.tenant_id = m.tenant_id AND x.entity_id = m.id{xwindow} \
@@ -1004,10 +1066,11 @@ const NEWEST_ROWS: &str = "(WITH RECURSIVE a(attr) AS (\
                 ELSE k.nth - interval '28 hours' END FROM (SELECT COALESCE((SELECT t.observed_at FROM (\
                 (SELECT t.observed_at FROM attr_instances t \
                   WHERE t.tenant_id = m.tenant_id AND t.entity_id = m.id AND t.attr_id = a.attr{window} \
+                    AND t.data ->> 'observedAt' IS NOT NULL \
                   ORDER BY t.observed_at DESC LIMIT greatest(${n}::bigint, 1)) \
                 UNION ALL \
                 (SELECT t.observed_at FROM attr_rows_at(m.tenant_id, m.id, a.attr) t \
-                  WHERE true{window} \
+                  WHERE t.data ->> 'observedAt' IS NOT NULL{window} \
                   ORDER BY t.observed_at DESC LIMIT greatest(${n}::bigint, 1))) t \
                 ORDER BY t.observed_at DESC OFFSET greatest(${n}::bigint - 1, 0) LIMIT 1), \
                 '-infinity'::timestamptz) AS nth) k) END AS th) c \
@@ -1231,7 +1294,7 @@ impl PgTemporalStore {
     /// A store that routes by `cutover` instead of `history_cutover`, so a
     /// test sets its own cut-over without moving every other test's rows.
     #[cfg(any(test, feature = "test-kit"))]
-    pub fn with_cutover(pool: PgPool, cutover: Option<chrono::DateTime<chrono::Utc>>) -> Self {
+    pub fn with_cutover(pool: PgPool, cutover: Option<time::OffsetDateTime>) -> Self {
         let mut s = Self::new(pool);
         s.keys.cutover = tokio::sync::OnceCell::new_with(Some(cutover));
         s
@@ -1457,19 +1520,23 @@ impl PgTemporalStore {
         // temporal queries forever. The shell carries the CURRENT
         // entity, so refresh on change; the IS DISTINCT FROM guard keeps
         // the common no-change append from churning the meta row.
-        sqlx::query(
+        // The one meta member the shell cannot refresh is a `scope` that
+        // holds instances (4.5.6 scope history, its deletion instances):
+        // the shell's is the current string array, and writing it over the
+        // history erased every scope change recorded so far.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO temporal_entities
                (tenant_id, id, types, scopes, meta, created_at, modified_at)
              VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz)
              ON CONFLICT (tenant_id, id) DO UPDATE SET
                types = EXCLUDED.types,
                scopes = EXCLUDED.scopes,
-               meta = EXCLUDED.meta,
+               meta = {KEPT_META},
                modified_at = EXCLUDED.modified_at
              WHERE temporal_entities.types IS DISTINCT FROM EXCLUDED.types
                 OR temporal_entities.scopes IS DISTINCT FROM EXCLUDED.scopes
-                OR temporal_entities.meta IS DISTINCT FROM EXCLUDED.meta",
-        )
+                OR temporal_entities.meta IS DISTINCT FROM {KEPT_META}"
+        )))
         .bind(tenant.as_str())
         .bind(id)
         .bind(&types)
@@ -1814,8 +1881,14 @@ impl PgTemporalStore {
         // `paged` is set only inside `if f.page.is_some()`, so binding the
         // two together says that in the type system instead of in a comment.
         if let (true, Some(page)) = (paged, f.page.as_ref()) {
-            select_total = ", count(*) OVER () AS total".into();
-            binds.push(B::Num(page.limit));
+            // count=true: the window count; otherwise one row past the page
+            // answers "is there a next page" without qualifying every match
+            if page.count {
+                select_total = ", count(*) OVER () AS total".into();
+                binds.push(B::Num(page.limit));
+            } else {
+                binds.push(B::Num(page.limit.saturating_add(1)));
+            }
             tail.push_str(&format!(" LIMIT ${}", binds.len()));
             binds.push(B::Num(page.offset));
             tail.push_str(&format!(" OFFSET ${}", binds.len()));
@@ -1844,11 +1917,17 @@ impl PgTemporalStore {
                     B::Float(x) => qy.bind(x),
                 };
             }
-            let rows = qy.fetch_all(&mut *tx).await?;
-            let mut total = if paged {
-                rows.first().map(|r| r.get::<i64, _>(1))
-            } else {
-                None
+            let mut rows = qy.fetch_all(&mut *tx).await?;
+            let uncounted = f.page.as_ref().filter(|p| paged && !p.count);
+            let mut total = match uncounted {
+                Some(page) => {
+                    let limit = usize::try_from(page.limit).unwrap_or(usize::MAX);
+                    let more = rows.len() > limit;
+                    rows.truncate(limit);
+                    super::entity::page_total(page, rows.len(), more)
+                }
+                None if paged => rows.first().map(|r| r.get::<i64, _>(1)),
+                None => None,
             };
             if paged && total.is_none() {
                 // offset past the end: the window function came back with the
@@ -2035,9 +2114,9 @@ impl PgTemporalStore {
                     sqlx::query(sqlx::AssertSqlSafe(format!(
                         "INSERT INTO attr_versions
                            (tenant_id, entity_id, attr_id, instance_id, dataset_id, observed_at,
-                            version, data, provenance)
+                            version, data, provenance, expires_at)
                          SELECT t.tenant_id, t.entity_id, t.attr_id, t.instance_id, t.dataset_id,
-                                t.observed_at, t.version, {}, t.provenance
+                                t.observed_at, t.version, {}, t.provenance, t.expires_at
                          FROM {} t JOIN jsonb_array_elements($3::jsonb) AS e
                            ON t.attr_id = e->>'a' AND t.instance_id = e->>'i'
                          ON CONFLICT DO NOTHING",
@@ -2046,7 +2125,7 @@ impl PgTemporalStore {
                     )))
                     .bind(tenant.as_str())
                     .bind(id)
-                    .bind(Value::Array(deletes.clone()))
+                    .bind(sqlx::types::Json(&deletes))
                     .execute(&mut *tx)
                     .await?;
                     for sql in [
@@ -2064,7 +2143,7 @@ impl PgTemporalStore {
                         sqlx::query(sql)
                             .bind(tenant.as_str())
                             .bind(id)
-                            .bind(Value::Array(deletes.clone()))
+                            .bind(sqlx::types::Json(&deletes))
                             .execute(&mut *tx)
                             .await?;
                     }
@@ -2110,6 +2189,21 @@ impl PgTemporalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two instances of one attribute observed at one instant in one
+    /// append keep the later value, as two appends do (the later one
+    /// replaces the stored row in place).
+    #[test]
+    fn unseen_keeps_the_last_value_of_one_observed_at() {
+        let row = |v: i64, i: &str| {
+            serde_json::json!({"attr_id": "a", "dataset_id": null, "instance_id": i,
+                "observed_at": "2026-01-01T00:00:00Z",
+                "data": {"type": "Property", "value": v, "observedAt": "2026-01-01T00:00:00Z"}})
+        };
+        let kept = unseen(vec![row(1, "i1"), row(2, "i2")]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["data"]["value"], 2);
+    }
     use crate::compile::temporal::InstanceRange;
 
     fn pair(n: usize) -> (String, String) {
@@ -2168,9 +2262,7 @@ mod tests {
     /// unreadable stamp and no cut-over stay in the text shape.
     #[test]
     fn is_keyed_routes_by_observed_at_against_the_cut_over() {
-        let cut = chrono::DateTime::parse_from_rfc3339("2026-10-26T00:00:00Z")
-            .ok()
-            .map(|t| t.to_utc());
+        let cut = antares_model::datetime::parse("2026-10-26T00:00:00Z");
         let row = |at: &str| serde_json::json!({"observed_at": at});
         let got = [
             is_keyed(&row("2026-10-26T00:00:00Z"), cut),
@@ -2505,6 +2597,25 @@ mod tests {
         };
         // half-pruning would silently skip the range: refuse instead
         assert!(attr_object_expr(&f, 1).is_none());
+    }
+
+    /// S3-06: without observedAt a row is dropped only when it repeats the
+    /// row kept before it in its (attribute, datasetId), as NEWEST_REPEATS
+    /// judges against the table: a value that comes back after another is
+    /// a new observation, and only a batch's first row of a series is held
+    /// against the table.
+    #[test]
+    fn unseen_keeps_a_value_that_returns_after_another() {
+        let row = |v: i64, i: &str| {
+            serde_json::json!({"attr_id": "a", "dataset_id": null,
+            "instance_id": i, "observed_at": "2026-01-01T00:00:00Z",
+            "data": {"type": "Property", "value": v}})
+        };
+        let kept = unseen(vec![row(1, "i1"), row(2, "i2"), row(1, "i3")]);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        let kept = unseen(vec![row(1, "i1"), row(1, "i2"), row(2, "i3")]);
+        let ids: Vec<_> = kept.iter().map(|r| r["instance_id"].clone()).collect();
+        assert_eq!(ids, ["i1", "i3"], "a repeat in a row is still one");
     }
 
     #[test]

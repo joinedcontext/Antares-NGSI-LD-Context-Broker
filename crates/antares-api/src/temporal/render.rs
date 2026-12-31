@@ -3,8 +3,8 @@
 
 use super::*;
 
-/// The most periods an aggregated `onChange` Attribute answers, rows and held gaps together.
-pub(super) const MAX_HELD_BUCKETS: usize = 10_000;
+/// The most periods an aggregated `onChange` Attribute answers ([`crate::bounds::MAX_HELD_BUCKETS`]).
+pub(super) use crate::bounds::MAX_HELD_BUCKETS;
 
 /// 6.3.10: the ceiling is a CUT, not a label. An Attribute holding more
 /// instances than the broker serves at once is truncated to the ceiling in
@@ -71,39 +71,6 @@ pub(super) fn truncate(w: &mut Windowed, timeprop: &str, descending: bool, limit
         }
     }
     (w.ts_min, w.ts_max) = (ts_min, ts_max);
-}
-
-/// Each instance of `w` replaced by its chain of versions in `chains` (the
-/// store's `versions`), the same measurement being the same Attribute,
-/// `observedAt` and `datasetId`. An instance the store keeps
-/// no version of stays as it is.
-pub(super) fn with_versions(w: &mut Windowed, chains: &Map<String, Value>) {
-    let key = |i: &Value| {
-        (
-            i.get("observedAt").and_then(Value::as_str).map(dt_key),
-            i.get("datasetId").cloned(),
-        )
-    };
-    for (attr, instances) in &mut w.attrs {
-        let Some(chain) = chains.get(attr).and_then(Value::as_array) else {
-            continue;
-        };
-        *instances = instances
-            .iter()
-            .flat_map(|inst| {
-                let own: Vec<Value> = chain
-                    .iter()
-                    .filter(|v| key(v) == key(inst))
-                    .cloned()
-                    .collect();
-                if own.is_empty() {
-                    vec![inst.clone()]
-                } else {
-                    own
-                }
-            })
-            .collect();
-    }
 }
 
 /// The instant a cut page ends at in its order: the boundary `truncate`
@@ -279,9 +246,11 @@ fn carry_held(
     dataset: Option<&Vec<String>>,
     timeprop: &str,
 ) {
-    let Some(start) = tq.and_then(|t| match t.timerel.as_str() {
-        "after" | "between" => Some(dt_key(&t.time_at)),
-        _ => None,
+    let Some(start) = tq.and_then(|t| match t.timerel {
+        crate::temporalq::Timerel::After | crate::temporalq::Timerel::Between => {
+            Some(dt_key(&t.time_at))
+        }
+        crate::temporalq::Timerel::Before | crate::temporalq::Timerel::Any => None,
     }) else {
         return;
     };
@@ -302,9 +271,11 @@ fn carry_held(
 /// before it — carry the latest pre-window instance into the
 /// representation (a temporal scope stays valid until replaced).
 fn carry_scope(instances: &mut Vec<Value>, v: &Value, tq: Option<&TemporalQ>) {
-    let Some(start) = tq.and_then(|t| match t.timerel.as_str() {
-        "after" | "between" => Some(t.time_at.as_str()),
-        _ => None,
+    let Some(start) = tq.and_then(|t| match t.timerel {
+        crate::temporalq::Timerel::After | crate::temporalq::Timerel::Between => {
+            Some(t.time_at.as_str())
+        }
+        crate::temporalq::Timerel::Before | crate::temporalq::Timerel::Any => None,
     }) else {
         return;
     };
@@ -358,18 +329,24 @@ pub(super) fn content_range(
     // The window bound is the query's own when the query names one; matching
     // on the pair keeps the timerel and the query that produced it together,
     // so no arm can reach for a query that is not there.
-    let named = tq.filter(|t| t.timerel != "any");
     let (start, end) = if !page.desc {
-        let start = match named.map(|t| (t.timerel.as_str(), t)) {
-            Some(("after" | "between", t)) => t.time_at.clone(),
-            _ => data_min.to_owned(),
+        let start = match tq.map(|t| (t.timerel, t)) {
+            Some((crate::temporalq::Timerel::After | crate::temporalq::Timerel::Between, t)) => {
+                t.time_at.clone()
+            }
+            Some((crate::temporalq::Timerel::Before | crate::temporalq::Timerel::Any, _))
+            | None => data_min.to_owned(),
         };
         (start, data_max.to_owned())
     } else {
-        let start = match named.map(|t| (t.timerel.as_str(), t)) {
-            Some(("before", t)) => t.time_at.clone(),
-            Some(("between", t)) => t.end_time_at.clone().unwrap_or_else(|| data_max.to_owned()),
-            _ => data_max.to_owned(),
+        let start = match tq.map(|t| (t.timerel, t)) {
+            Some((crate::temporalq::Timerel::Before, t)) => t.time_at.clone(),
+            Some((crate::temporalq::Timerel::Between, t)) => {
+                t.end_time_at.clone().unwrap_or_else(|| data_max.to_owned())
+            }
+            Some((crate::temporalq::Timerel::After | crate::temporalq::Timerel::Any, _)) | None => {
+                data_max.to_owned()
+            }
         };
         (start, data_min.to_owned())
     };
@@ -377,6 +354,10 @@ pub(super) fn content_range(
     // of the complete representation the client asked for — the requested
     // firstN or lastN, or "*" when the window leaves it unknown.
     let size = page.n.map_or_else(|| "*".to_owned(), |n| n.to_string());
+    // The unit is spelled as the ETSI conformance suite asserts it
+    // (021_15, 021_16, 020_13: `date-time`). 6.3.10 writes "shall be equal
+    // to "DateTime""; where the clause and the suite disagree the broker
+    // answers what clients are tested against.
     Some(format!("date-time {start}-{end}/{size}"))
 }
 
@@ -773,12 +754,9 @@ pub(crate) fn parse_trepr(
     if let Some(o) = params.get("omit") {
         r.omit = Some(crate::repr::parse_projection(o, ctx)?);
     }
-    if let Some(a) = params.get("attrs") {
-        r.attrs = Some(a.split(',').map(|t| ctx.expand_key(t.trim())).collect());
-    }
-    r.dataset_id = params
-        .get("datasetId")
-        .map(|s| s.split(',').map(|d| d.trim().to_owned()).collect());
+    // the same validation the entity reading applies (6.4.3.2)
+    r.attrs = crate::repr::attrs_list(params, ctx)?;
+    r.dataset_id = crate::repr::dataset_id_list(params)?;
     r.page = InstancePage::parse(params)?;
     if let Some(m) = params.get("aggrMethods") {
         r.aggr_methods = parse_aggr_methods(m)?;
@@ -844,8 +822,7 @@ fn parse_aggr_methods(m: &str) -> Result<Vec<String>, NgsiError> {
 }
 
 /// 4.11: the value space ends where duration arithmetic does —
-/// beyond ~100 years chrono::Duration::seconds is out of bounds
-/// (a panic, i.e. a remote 500), so such periods are rejected.
+/// a period beyond ~100 years is rejected.
 /// Both components are bounded at ~100 years, the months in their own
 /// unit since a month is not a fixed number of seconds.
 fn checked_aggr_period(d: &str) -> Result<AggrPeriod, NgsiError> {

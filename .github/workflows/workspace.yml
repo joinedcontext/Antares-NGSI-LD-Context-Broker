@@ -61,6 +61,30 @@ jobs:
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@v7
+      # The suite starts brokers by the hundred, up to ten per test, each with
+      # the default 20-connection pool (ANTARES_PG_POOL), and since the
+      # interval sweep visits up to eight Tenants at once a booting notifier
+      # really draws on it. The image's 100 connections then ran out: the log
+      # showed "too many clients already" and the tests "connect: PoolTimedOut"
+      # or a notification that never came. docs/src/operations.md sizes
+      # max_connections from the pools that share it; this sizes the test
+      # database the same way. A service takes no server flags, so the
+      # setting goes in through ALTER SYSTEM and a restart.
+      - name: Postgres sized for the suite's broker pools
+        run: |
+          ready() {
+            for _ in $(seq 60); do
+              docker exec "$1" pg_isready -U antares -q && return
+              sleep 1
+            done
+          }
+          for c in ${{ job.services.postgis.id }} ${{ job.services.timescaledb.id }}; do
+            ready "$c"
+            docker exec "$c" psql -U antares -d antares -qc "ALTER SYSTEM SET max_connections = 500"
+            docker restart "$c" >/dev/null
+            ready "$c"
+            docker exec "$c" psql -U antares -d antares -tAc "SHOW max_connections" | grep -qx 500
+          done
       # Five feature-set builds run below, and cargo keeps each one's
       # artifacts side by side in target/ — the last of them linked the
       # broker binary onto a full filesystem and the linker died with
@@ -78,12 +102,12 @@ jobs:
         with:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
-      # Cache rule for every workflow a pull request or a tag can reach: a
+      # Cache rule for every workflow a pull request or a release can reach: a
       # pull request reads the cache and never writes one (it starts warm
-      # and cannot evict or shadow the branch caches), a v* tag reads none
+      # and cannot evict or shadow the branch caches), a release run reads none
       # (a release is built from the sources alone).
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ !github.event.inputs.release }}
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
           # a red job still saves its target dir, so the retry is warm
@@ -218,11 +242,21 @@ jobs:
       # broken (an empty column reads as "nothing happened") — check them here.
       - name: ETSI sampling self-check
         run: python3 dev/etsi-selftest.py
+      # The official suite's gate (dev/etsi-baseline.py) and its fetch helper
+      # on fixture runs and a local git repo standing in for forge: a gate
+      # that stopped telling regressions from upstream changes would pass.
+      - name: ETSI baseline gate self-check
+        run: python3 dev/etsi-baseline.py selftest
       # Same failure shape one layer over: the merged coverage table counts
       # functions from lcov FN records, and a wrong key there prints a
       # plausible percentage rather than an error.
       - name: Coverage attribution self-check
         run: python3 dev/coverage-attribution.py --selftest
+      # The dependency vet (deps-vet.yml) is a gate whose wrong answer is a
+      # green check: a lockfile diff it misreads or a rule that stops firing
+      # passes everything. Its fixtures plant each rule once, offline.
+      - name: Dependency vet self-check
+        run: python3 dev/deps-vet.py selftest
       # Ledger integrity: a clause file that stops parsing silently
       # drops out of every count — make that (and status typos, robot drift)
       # a red build instead.
@@ -309,7 +343,7 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ !github.event.inputs.release }}
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       # --locked matters most here: without it an old cargo would happily
@@ -333,7 +367,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ !github.event.inputs.release }}
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo check --locked -p ${{ matrix.crate }} -j 2

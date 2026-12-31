@@ -70,7 +70,8 @@ fn shutdown(st: AppState) {
     st.store.set_change_hook(std::sync::Arc::new(
         |_: &antares_model::TenantId,
          _: Option<serde_json::Value>,
-         _: Option<serde_json::Value>|
+         _: Option<serde_json::Value>,
+         _: antares_store::ChangeVersion|
          -> antares_store::HookFuture<'_> { Box::pin(async {}) },
     ));
     let store = st.store.clone();
@@ -129,7 +130,7 @@ fn snapshot_and_entity_map_survive_restart() {
             "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})
         .to_string();
         let (status, h, b) = send_h(&st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), &[]).await;
-        assert_eq!(status, StatusCode::CREATED, "{b}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{b}");
         let loc = h.get("Location").unwrap().to_str().unwrap().to_owned();
         let ready = wait_ready(&st, &loc).await;
         assert_eq!(ready["snapshotStatus"], "success", "{ready}");

@@ -32,15 +32,6 @@ pub(super) async fn retrieve_temporal_outer(
     .await
 }
 
-/// Vanilla: `check_params` already refused `versions` as unknown.
-pub(super) fn versions_asked(
-    _st: &AppState,
-    _params: &HashMap<String, String>,
-    _headers: &HeaderMap,
-) -> ApiResult<bool> {
-    Ok(false)
-}
-
 pub(super) async fn retrieve_temporal_inner(
     st: &AppState,
     id: &str,
@@ -50,7 +41,6 @@ pub(super) async fn retrieve_temporal_inner(
 ) -> ApiResult<Response> {
     let tenant = tenant_from(headers)?;
     check_params(params, RETRIEVE_PARAMS)?;
-    let versions = versions_asked(st, params, headers)?;
     let accept = parse_accept(headers)?;
     let ctx = request_context(&st.loader, headers).await?;
     let filter = gate!(st, &tenant, headers, "5.7.3", ids: &[id]).await?;
@@ -120,10 +110,6 @@ pub(super) async fn retrieve_temporal_inner(
             page_n.desc,
             page_n.size(st.temporal_default_instances, st.temporal_instance_limit),
         );
-        // after the cut: lastN counts measurements, never versions
-        if versions {
-            with_versions(&mut w, &st.temporal.versions(&tenant, id).await?);
-        }
     }
     let payload = present_temporal(&doc, &w, &ctx, &trepr, tq.as_ref(), &timeprop)?;
     if (trepr.pick.is_some() || trepr.omit.is_some())
@@ -192,7 +178,7 @@ fn retrieve_filter<'a>(
         range: tq
             .filter(|_| !replays)
             .map(|t| antares_store::filter::InstanceRange {
-                timerel: &t.timerel,
+                timerel: t.timerel.as_str(),
                 time_at: &t.time_at,
                 end_time_at: t.end_time_at.as_deref(),
                 timeproperty: &t.timeproperty,
@@ -378,17 +364,7 @@ pub(super) fn merge_temporal_docs(base: &mut Value, add: &Value, aux: bool, time
         return;
     };
     for (k, v) in source {
-        if [
-            "id",
-            "type",
-            "scope",
-            "createdAt",
-            "modifiedAt",
-            "deletedAt",
-            "expiresAt",
-        ]
-        .contains(&k.as_str())
-        {
+        if antares_model::is_meta(k) {
             target.entry(k.clone()).or_insert_with(|| v.clone());
             continue;
         }

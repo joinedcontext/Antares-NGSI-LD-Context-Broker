@@ -2,6 +2,7 @@
 //! Shared application state.
 
 use antares_jsonld::Loader;
+use antares_model::datetime::DateTimeExt;
 #[cfg(feature = "test-kit")]
 use antares_sql::store::{any::AnyStore, Store};
 use antares_store::{CurrentStateDriver, TemporalDriver};
@@ -55,11 +56,11 @@ impl std::str::FromStr for TemporalRecord {
 /// No member relaxes authorization, tenant isolation or an input limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
-    /// `ANTARES_NON_OBJECT_BODY=bad-request-data`: a JSON body that is no
+    /// `ANTARES_NON_OBJECT_BODY=invalid-request`: a JSON body that is no
     /// object (`[]`, `[1,2,3]`) where an object is expected answers
-    /// BadRequestData (TS 104 175 8.2.3 second bullet, forge all-fixes,
-    /// Coraine) instead of InvalidRequest (ETSI 001_02_02).
-    pub non_object_bad_request_data: bool,
+    /// InvalidRequest, as before TS 104 175, instead of BadRequestData (TS
+    /// 104 175 8.2.3 second bullet, ETSI 001_02_02).
+    pub non_object_invalid_request: bool,
     /// `ANTARES_FED_WRITE_SOURCE_404=ignore`: on a distributed write, a
     /// source's 404 beside a success counts as "no data" (204, forge
     /// all-fixes, Coraine) instead of a part of the 207 (ETSI D002_02_*_inc).
@@ -88,10 +89,10 @@ impl Profile {
         implicit_tenants: Option<String>,
     ) -> Result<Self, String> {
         Ok(Self {
-            non_object_bad_request_data: profile_choice(
+            non_object_invalid_request: profile_choice(
                 "ANTARES_NON_OBJECT_BODY",
                 non_object_body,
-                ["invalid-request", "bad-request-data"],
+                ["bad-request-data", "invalid-request"],
             )?,
             fed_write_ignore_404: profile_choice(
                 "ANTARES_FED_WRITE_SOURCE_404",
@@ -216,9 +217,8 @@ pub struct KnownTenants(std::sync::Mutex<std::collections::HashMap<String, Insta
 impl KnownTenants {
     /// How long a remembered "exists" stands in for the store's answer.
     pub const TTL: std::time::Duration = std::time::Duration::from_secs(30);
-    /// The most names held at once (ADR-0001's 10 000-tenant target): a
-    /// full map takes no new name until its old entries age out.
-    pub const CAP: usize = 10_000;
+    /// The most names held at once ([`crate::bounds::MAX_KNOWN_TENANTS`]).
+    pub const CAP: usize = crate::bounds::MAX_KNOWN_TENANTS;
 
     fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Instant>> {
         self.0
@@ -401,12 +401,18 @@ pub struct Shared {
     pub pending_changes: Arc<std::sync::atomic::AtomicUsize>,
     /// Called after every Subscription and Context Source Registration
     /// Subscription CUD, so the mirror the matcher reads follows the store.
-    /// On the bus the wiring pushes the change into the KV mirror bucket;
-    /// in local mode it applies to this process's own mirror.
+    /// On the bus the wiring pushes the change into the KV mirror bucket
+    /// and answers a receiver that fires once the bucket holds it; in local
+    /// mode it applies to this process's own mirror and answers `None`.
     #[allow(clippy::type_complexity)] // a boxed callback, named where it is installed
     pub sub_sync: Option<
         Arc<
-            dyn Fn(&antares_model::TenantId, antares_store::Kind, &str, Option<&serde_json::Value>)
+            dyn Fn(
+                    &antares_model::TenantId,
+                    antares_store::Kind,
+                    &str,
+                    Option<&serde_json::Value>,
+                ) -> MirrorSync
                 + Send
                 + Sync,
         >,
@@ -418,13 +424,18 @@ pub struct Shared {
     /// bus=local: takes the entity changes one request buffered (the history
     /// layer hands them over after the handler) so the matcher sees a batch
     /// request as one unit. `None` until the local pipeline is wired.
-    pub change_flush: Option<Arc<dyn Fn(Vec<crate::mirror::Change>) + Send + Sync>>,
+    pub change_flush: Option<Arc<dyn Fn(Vec<crate::mirror::VersionedChange>) + Send + Sync>>,
     /// Called after every Registration CUD: bus=nats publishes the delta on
-    /// `ANTARES_REGISTRY`, bus=local applies it to `reg_mirror` in process.
-    /// `None` while no mirror is wired.
+    /// `ANTARES_REGISTRY` and answers a receiver that fires once the stream
+    /// holds it, bus=local applies it to `reg_mirror` in process and answers
+    /// `None`. `None` while no mirror is wired.
     #[allow(clippy::type_complexity)] // a boxed callback, named where it is installed
     pub reg_sync: Option<
-        Arc<dyn Fn(&antares_model::TenantId, &str, Option<&serde_json::Value>) + Send + Sync>,
+        Arc<
+            dyn Fn(&antares_model::TenantId, &str, Option<&serde_json::Value>) -> MirrorSync
+                + Send
+                + Sync,
+        >,
     >,
     /// The ONE per-process compiled registration mirror, delta-fed from
     /// `ANTARES_REGISTRY` (bus=nats) or by `reg_sync` (bus=local); expiry
@@ -486,6 +497,17 @@ pub struct Shared {
     /// How a notification is delivered: attempts, backoff, age ceiling.
     /// Default = one attempt (5.8.6 as written).
     pub delivery: antares_notifier::DeliveryPolicy,
+    /// Retry chains of failed notifications running at once
+    /// (`bounds::RETRY_CHAINS`): each holds its payload for the policy's
+    /// whole age, so a fast-failing endpoint under a write stream could
+    /// otherwise grow them without limit. Native only: wasm32 sends once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) retry_slots: Arc<tokio::sync::Semaphore>,
+    /// splitEntities merges of inbound notifications running at once
+    /// (`bounds::SPLIT_MERGES`): a merge runs after the source was
+    /// answered, so its slot is taken before, and a notification that
+    /// finds none free is answered 503.
+    pub split_merges: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::ops::Deref for AppState {
@@ -721,19 +743,22 @@ impl AppState {
         // 5.8.1.4: this URL is handed to peer brokers as the notification
         // endpoint for distributed subscriptions — the default must carry
         // the HTTP port or peers dial port 80 (ETSI-matrix ADV_02 shape).
-        let public_url =
-            std::env::var("ANTARES_PUBLIC_URL").unwrap_or_else(|_| {
-                match std::env::var("ANTARES_HTTP_PORT") {
-                    Ok(p) if p != "80" => format!("http://{host_alias}:{p}"),
-                    _ => format!("http://{host_alias}"),
-                }
+        // An empty setting is no setting.
+        let public_url = std::env::var("ANTARES_PUBLIC_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| match std::env::var("ANTARES_HTTP_PORT") {
+                Ok(p) if p != "80" => format!("http://{host_alias}:{p}"),
+                _ => format!("http://{host_alias}"),
             });
         let temporal_name = temporal.supported().then(|| store_name.to_owned());
         // 6.3.8 is the mandatory binding; clause 7's MQTT one is optional and
         // registers only when compiled in. Both go through the registry, so
         // notification delivery never names a transport.
+        // it sends POSTs only (notifications, snapshot pushes): it follows
+        // no redirect that would turn one into a GET
         let http = outbound_client(
-            egress_policy,
+            antares_jsonld::post_client_builder(egress_policy),
             std::time::Duration::from_secs(slow_factor().saturating_mul(5)),
         );
         let mut sinks = antares_notifier::SinkRegistry::default();
@@ -758,7 +783,7 @@ impl AppState {
                 max_answer_bytes: crate::bounds::MAX_ANSWER_BYTES,
                 http: http.clone(),
                 fed_http: outbound_client(
-                    egress_policy,
+                    antares_jsonld::client_builder(egress_policy),
                     std::time::Duration::from_secs(slow_factor().saturating_mul(8)),
                 ),
                 sinks: Arc::new(sinks),
@@ -789,8 +814,11 @@ impl AppState {
                 subject_required: false,
                 history_off: HistoryOff::default(),
                 public_url,
-                snapshot_cap: 1024,
+                snapshot_cap: crate::bounds::MAX_SNAPSHOTS_PER_TENANT,
                 delivery: antares_notifier::DeliveryPolicy::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                retry_slots: Arc::new(tokio::sync::Semaphore::new(crate::bounds::RETRY_CHAINS)),
+                split_merges: Arc::new(tokio::sync::Semaphore::new(crate::bounds::SPLIT_MERGES)),
             }),
         }
     }
@@ -1063,16 +1091,21 @@ impl AppState {
     /// what the mirror does with it: a Subscription is indexed as a document,
     /// a Context Source Registration Subscription only wakes the interval
     /// sweep (5.11.7) — it is matched against registrations, not entities.
-    pub(crate) fn sub_changed(
+    ///
+    /// On the bus the write waits, up to [`MIRROR_SYNC_WAIT`], for the mirror
+    /// bucket to hold the row: answered first, a Subscription could reach
+    /// the matcher pods after a change the client wrote right after the 201,
+    /// and that change then notified nobody. A bus that does not answer in
+    /// time leaves the sync to its own retries, as before.
+    pub(crate) async fn sub_changed(
         &self,
         tenant: &antares_model::TenantId,
         kind: antares_store::Kind,
         id: &str,
         doc: Option<&serde_json::Value>,
     ) {
-        if let Some(h) = &self.sub_sync {
-            h(tenant, kind, id, doc);
-        }
+        let Some(h) = &self.sub_sync else { return };
+        mirrored(h(tenant, kind, id, doc)).await;
     }
 
     /// 5.2.34: stamp the per-registration cooldown locally AND on the other
@@ -1093,38 +1126,35 @@ impl AppState {
         }
     }
 
-    /// Fire the registration-delta hook (no-op in local mode).
+    /// Fire the registration-delta hook. The write awaits the answer with
+    /// [`mirrored`] before it responds, outside the registration write lock:
+    /// answered first, the client's next request could reach an api pod that
+    /// did not know the registration, and a Retrieve Entity was then a 404
+    /// where the single source should have been asked.
     pub(crate) fn reg_changed(
         &self,
         tenant: &antares_model::TenantId,
         id: &str,
         doc: Option<&serde_json::Value>,
-    ) {
-        if let Some(h) = &self.reg_sync {
-            h(tenant, id, doc);
-        }
+    ) -> MirrorSync {
+        self.reg_sync.as_ref().and_then(|h| h(tenant, id, doc))
     }
 }
+
+/// Outbound timeouts stretch 10× under a sanitizer: the one switch, kept by
+/// the crate whose clients every outbound request uses.
+pub use antares_jsonld::slow_factor;
 
 /// The ONE outbound-client construction for this crate (timeouts at
 /// construction). Title-case headers are an http1 knob and timeouts are
 /// client-level knobs — both native-only; the browser's fetch supplies its
 /// own transport on wasm32.
-/// Outbound timeouts stretch 10× when the test binary runs under a
-/// sanitizer (ANTARES_TEST_SANITIZER, set by the strict workflow):
-/// ThreadSanitizer slows every thread, and 371 tests sharing one runner
-/// pushed loopback forwards past the 2 s connect / 5 s total limits —
-/// each run failing a different test with a 504. Production is unchanged.
-pub fn slow_factor() -> u64 {
-    antares_jsonld::slow_factor()
-}
-
 fn outbound_client(
-    policy: antares_jsonld::EgressPolicy,
+    builder: reqwest::ClientBuilder,
     total: std::time::Duration,
 ) -> antares_jsonld::HttpClient {
     let b = antares_jsonld::with_timeouts(
-        antares_jsonld::client_builder(policy),
+        builder,
         std::time::Duration::from_secs(slow_factor().saturating_mul(2)),
         total,
     );
@@ -1177,7 +1207,7 @@ async fn hosted_row_id(
 
 /// Server-managed timestamp, ISO 8601 UTC with milliseconds.
 pub fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    time::OffsetDateTime::now_utc().to_utc_millis()
 }
 
 #[cfg(test)]
@@ -1620,5 +1650,125 @@ mod clone_cost {
         let mut c = a.clone();
         c.max_limit = 1;
         assert_eq!(call(&c).await, axum::http::StatusCode::FORBIDDEN);
+    }
+}
+
+/// What a mirror sync hook answers: a receiver that fires once the bus holds
+/// the row, `None` when there is nothing to wait for.
+pub type MirrorSync = Option<tokio::sync::oneshot::Receiver<()>>;
+
+/// How long a Subscription or Registration write waits for the bus to hold it
+/// ([`mirrored`]). A put answers in milliseconds; the bound only matters while
+/// the bus is unreachable.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MIRROR_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Wait, up to [`MIRROR_SYNC_WAIT`], for a sync hook's row to reach the bus.
+/// A sync that gave up ends the wait; one that is late goes on by itself.
+pub(crate) async fn mirrored(synced: MirrorSync) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(synced) = synced {
+        let _ = tokio::time::timeout(MIRROR_SYNC_WAIT, synced).await;
+    }
+    #[cfg(target_arch = "wasm32")]
+    drop(synced);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mirror_sync_wait {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A Subscription write returns once the bus mirror holds the row, so a
+    /// change the client writes after the 201 cannot reach a matcher pod
+    /// ahead of the Subscription; a sync that gave up ends the wait at once.
+    #[tokio::test]
+    async fn a_subscription_write_waits_for_the_mirror_to_hold_it() {
+        let tenant = antares_model::TenantId::default();
+        let mut st = AppState::new("antares".into());
+        st.sub_sync = Some(Arc::new(|_, _, _, _| {
+            let (landed, synced) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = landed.send(());
+            });
+            Some(synced)
+        }));
+        let t = Instant::now();
+        st.sub_changed(&tenant, antares_store::Kind::Subscription, "urn:x:1", None)
+            .await;
+        assert!(
+            t.elapsed() >= Duration::from_millis(300),
+            "answered before the mirror held the row"
+        );
+
+        st.sub_sync = Some(Arc::new(|_, _, _, _| {
+            let (_gave_up, synced) = tokio::sync::oneshot::channel::<()>();
+            Some(synced)
+        }));
+        let t = Instant::now();
+        st.sub_changed(&tenant, antares_store::Kind::Subscription, "urn:x:1", None)
+            .await;
+        assert!(
+            t.elapsed() < MIRROR_SYNC_WAIT,
+            "a sync that gave up held the write for the whole bound"
+        );
+    }
+
+    /// The same for a Registration: create, update and delete each answer
+    /// once the bus holds the change, so the client's next request finds
+    /// every api pod told of it.
+    #[tokio::test]
+    async fn a_registration_write_waits_for_the_bus_to_hold_it() {
+        use tower::ServiceExt;
+        let mut st = AppState::new("antares".into());
+        st.reg_sync = Some(Arc::new(|_, _, _| {
+            let (landed, synced) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = landed.send(());
+            });
+            Some(synced)
+        }));
+        let reg = serde_json::json!({
+            "id": "urn:ngsi-ld:ContextSourceRegistration:wait",
+            "type": "ContextSourceRegistration",
+            "information": [{"entities": [{"type": "Vehicle"}]}],
+            "endpoint": "http://csr.example.test"
+        });
+        let one = "/ngsi-ld/v1/csourceRegistrations/urn:ngsi-ld:ContextSourceRegistration:wait";
+        for (method, uri, body, status) in [
+            (
+                "POST",
+                "/ngsi-ld/v1/csourceRegistrations",
+                reg.to_string(),
+                201,
+            ),
+            (
+                "PATCH",
+                one,
+                r#"{"endpoint":"http://b.example.test"}"#.into(),
+                204,
+            ),
+            ("DELETE", one, String::new(), 204),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Content-Type", "application/json")
+                .header("Content-Length", body.len())
+                .body(axum::body::Body::from(body))
+                .expect("request");
+            let t = Instant::now();
+            let res = crate::router(st.clone())
+                .oneshot(req)
+                .await
+                .expect("response");
+            assert_eq!(res.status().as_u16(), status, "{method}");
+            assert!(
+                t.elapsed() >= Duration::from_millis(300),
+                "{method} answered before the bus held the change"
+            );
+        }
     }
 }

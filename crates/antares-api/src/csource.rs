@@ -590,7 +590,9 @@ fn validate_auxiliary_ops(doc: &Map<String, Value>) -> Result<(), NgsiError> {
 /// contains any of the Attributes defined in the registration, an error of
 /// type Conflict shall be raised." Redirect: "If an existing Entity already
 /// matches the Context Source Registration, an error of type Conflict shall
-/// be raised."
+/// be raised." A registration that names Attributes is matched by an Entity
+/// holding one of them, so an Entity split over two brokers can have the rest
+/// of its Attributes registered (ETSI IOP_002_04_02, IOP_004_02_01).
 ///
 /// Read shape, not read volume: this runs under the process-wide
 /// registration write lock, so a fold of the tenant here stalls every other
@@ -677,8 +679,9 @@ async fn check_entity_conflict(
                     // exclusive names concrete Attributes (4.3.6.3) — only
                     // an entity already carrying one of them conflicts
                     "exclusive" => attrs.iter().any(|a| existing.get(a).is_some()),
-                    // redirect: any matching entity conflicts
-                    _ => true,
+                    // redirect: any matching entity, on every Attribute
+                    // when the registration names none
+                    _ => attrs.is_empty() || attrs.iter().any(|a| existing.get(a).is_some()),
                 };
                 if conflict {
                     return Some(NgsiError::Conflict(format!(
@@ -833,8 +836,8 @@ pub fn validate_exclusive(doc: &Map<String, Value>) -> Result<(), NgsiError> {
 /// 5.9.2, registering an exclusive Context Source when "an exclusive or
 /// redirect Context Source Registration already matches against the Entity ID
 /// (URI) and any of the Attributes defined in the registration" raises a
-/// Conflict (409; Table 6.3.2-1 defines no Conflict type, so it travels as
-/// AlreadyExists — the project's standing 409 mapping). Redirect overlapping
+/// Conflict (409, the type `check_entity_conflict` raises for the same
+/// clause). Redirect overlapping
 /// redirect stays legal: "operations are distributed to all registered
 /// Context Sources".
 pub async fn check_proxied_overlap(
@@ -884,40 +887,42 @@ pub async fn check_proxied_overlap(
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            let empty = Vec::new();
-            let entities = info
-                .get("entities")
-                .and_then(Value::as_array)
-                .unwrap_or(&empty);
-            let ids: Vec<String> = entities
-                .iter()
-                .filter_map(|e| e.get("id").and_then(Value::as_str))
-                .map(str::to_owned)
-                .collect();
-            let types: Vec<String> = entities
-                .iter()
-                .flat_map(ei_types)
-                .map(str::to_owned)
-                .collect();
-            let spec = CsrSpec {
-                types: (!types.is_empty()).then_some(types),
-                ids: (!ids.is_empty()).then_some(ids),
-                id_pattern: entities
-                    .iter()
-                    .find_map(|e| e.get("idPattern").and_then(Value::as_str))
-                    .map(str::to_owned),
-                attrs: (!attrs.is_empty()).then_some(attrs),
-                dataset_ids: None,
-                csf: None,
-                geo: None,
-                temporal: None,
+            // each EntityInfo is its own selector: folded into one spec,
+            // the id of one would narrow the types of another
+            let entities: Vec<Option<&Value>> = match info.get("entities").and_then(Value::as_array)
+            {
+                Some(es) if !es.is_empty() => es.iter().map(Some).collect(),
+                _ => vec![None],
             };
-            if csr_matches(&spec, other, ctx) {
-                let oid = other.get("id").and_then(Value::as_str).unwrap_or("?");
-                return Err(NgsiError::AlreadyExists(format!(
-                    "proxied registration overlaps {oid} for the same combination of \
-                     Entity ID and Attributes (4.3.6.3)"
-                )));
+            for e in entities {
+                let ids: Vec<String> = e
+                    .and_then(|e| e.get("id"))
+                    .and_then(Value::as_str)
+                    .map(|i| vec![i.to_owned()])
+                    .unwrap_or_default();
+                let types: Vec<String> = e
+                    .map(|e| ei_types(e).into_iter().map(str::to_owned).collect())
+                    .unwrap_or_default();
+                let spec = CsrSpec {
+                    types: (!types.is_empty()).then_some(types),
+                    ids: (!ids.is_empty()).then_some(ids),
+                    id_pattern: e
+                        .and_then(|e| e.get("idPattern"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    attrs: (!attrs.is_empty()).then(|| attrs.clone()),
+                    dataset_ids: None,
+                    csf: None,
+                    geo: None,
+                    temporal: None,
+                };
+                if csr_matches(&spec, other, ctx) {
+                    let oid = other.get("id").and_then(Value::as_str).unwrap_or("?");
+                    return Err(NgsiError::Conflict(format!(
+                        "proxied registration overlaps {oid} for the same combination of \
+                         Entity ID and Attributes (4.3.6.3)"
+                    )));
+                }
             }
         }
         Ok(())
@@ -1072,7 +1077,7 @@ pub async fn create_registration(
             }
             doc
         };
-        st.reg_changed(&tenant, &id, Some(&doc));
+        crate::state::mirrored(st.reg_changed(&tenant, &id, Some(&doc))).await;
         crate::notify::csource_fanout(&st, &tenant, None, Some(doc)).await;
         Ok::<_, ApiError>(created(
             format!("/ngsi-ld/v1/csourceRegistrations/{id}"),
@@ -1103,13 +1108,9 @@ pub async fn retrieve_registration(
             .filter(|d| !reg_expired(d))
             .ok_or_else(|| NgsiError::ResourceNotFound(format!("registration {id} not found")))?;
         let sys = sys_attrs_asked(&params);
-        Ok::<_, ApiError>(respond(
-            StatusCode::OK,
-            present_registration(&doc, &ctx, sys),
-            &ctx,
-            accept,
-            &tenant,
-        ))
+        let mut shown = present_registration(&doc, &ctx, sys);
+        crate::registry::mask_registration(&mut shown);
+        Ok::<_, ApiError>(respond(StatusCode::OK, shown, &ctx, accept, &tenant))
     };
     go.await.unwrap_or_else(|e| e.into_response())
 }
@@ -1233,7 +1234,7 @@ pub async fn query_registrations(
         let scope_q = params.get("scopeQ").cloned();
         // temporal query: validate + interval presence rules (5.10.2.4)
         let temporal = crate::temporalq::TemporalQ::from_params(&params, false)?
-            .filter(|t| t.timerel != "any");
+            .filter(|t| t.timerel != crate::temporalq::Timerel::Any);
         // 5.10.2.4 fixes the order: run the query returning the
         // registrations that "meet all the applicable conditions", THEN
         // "Pagination logic shall be in place as mandated by clause 5.5.9".
@@ -1271,8 +1272,14 @@ pub async fn query_registrations(
                 }
             }
             if let Some(g) = &geo {
-                match doc.get("location") {
-                    Some(geom) if g.matches_geometry(geom) => {}
+                // 12.3.3.4: "matched against the GeoProperty identified in
+                // the geoquery", `location` when it names none
+                let member = match g.geoproperty.as_str() {
+                    "" => "location".to_owned(),
+                    named => ctx.compact_iri(&ctx.expand_key(named)),
+                };
+                match doc.get(&member) {
+                    Some(geom) if g.may_match_in(geom) => {}
                     _ => return false,
                 }
             }
@@ -1296,6 +1303,7 @@ pub async fn query_registrations(
             .iter()
             .map(|d| {
                 let mut r = present_registration(d, &ctx, sys);
+                crate::registry::mask_registration(&mut r);
                 if let Some(o) = r.as_object_mut() {
                     o.retain(|k, _| {
                         pick.as_ref().is_none_or(|p| p.contains(&k.as_str()))
@@ -1360,7 +1368,6 @@ pub(crate) async fn walk_docs(
     Ok(())
 }
 
-/// Every registration of one tenant that `keep` accepts.
 /// Every registration of one tenant that `keep` accepts, up to `ceiling`.
 ///
 /// 5.10.2.4 filters before it pages, so the page cannot be pushed into the
@@ -1426,15 +1433,16 @@ pub async fn update_registration(
             "fragment must be a JSON object".into(),
         ))?;
         gate!(st, &tenant, &headers, "5.9.3", ids: &[&id]).await?;
-        let norm = normalize_registration(obj, &parsed.ctx, true)?;
+        let mut norm = normalize_registration(obj, &parsed.ctx, true)?;
         let ts = now_iso();
         // The 5.9.3.4 re-checks below read the registration set that the
         // mutate then writes — the pair is atomic or a concurrent write can
         // invalidate the checks between them.
-        let (before, res) = {
+        let (before, res, after, synced) = {
             let _serialized = registration_write_lock(&tenant).await;
             let before = take_live_registration(&st, &tenant, &id).await?;
             if let Some(prev) = before.as_ref().and_then(Value::as_object) {
+                crate::registry::keep_masked_registration(&mut norm, prev)?;
                 // validate the post-merge document (4.3.6.3) BEFORE mutating:
                 // a patch may flip the mode or rewrite information
                 let mut merged = prev.clone();
@@ -1467,14 +1475,22 @@ pub async fn update_registration(
                     Ok::<(), NgsiError>(())
                 })
                 .await?;
-            (before, res)
+            // read back and mirrored under the lock: a delete waits for it,
+            // so the mirror never takes back a registration already deleted
+            let (after, synced) = if matches!(res, Some(Ok(()))) {
+                let after = st.store.get(&tenant, Kind::Registration, &id).await?;
+                let synced = st.reg_changed(&tenant, &id, after.as_ref());
+                (after, synced)
+            } else {
+                (None, None)
+            };
+            (before, res, after, synced)
         };
+        crate::state::mirrored(synced).await;
         match res {
             None => Err(NgsiError::ResourceNotFound(format!("registration {id} not found")).into()),
             Some(Err(e)) => Err(ApiError::from(e)),
             Some(Ok(())) => {
-                let after = st.store.get(&tenant, Kind::Registration, &id).await?;
-                st.reg_changed(&tenant, &id, after.as_ref());
                 crate::notify::csource_fanout(&st, &tenant, before, after).await;
                 Ok(no_content(&tenant))
             }
@@ -1497,9 +1513,19 @@ pub async fn delete_registration(
             .map_err(|_| NgsiError::BadRequestData(format!("invalid registration id {id:?}")))?;
         check_params(&params, &["local"])?;
         gate!(st, &tenant, &headers, "5.9.4", ids: &[&id]).await?;
-        let before = take_live_registration(&st, &tenant, &id).await?;
-        if st.store.delete(&tenant, Kind::Registration, &id).await? {
-            st.reg_changed(&tenant, &id, None);
+        // the write lock every registration write holds, so an update's
+        // read-back cannot put the deleted registration back in the mirror
+        let (before, deleted, synced) = {
+            let _serialized = registration_write_lock(&tenant).await;
+            let before = take_live_registration(&st, &tenant, &id).await?;
+            let deleted = st.store.delete(&tenant, Kind::Registration, &id).await?;
+            let synced = deleted
+                .then(|| st.reg_changed(&tenant, &id, None))
+                .flatten();
+            (before, deleted, synced)
+        };
+        crate::state::mirrored(synced).await;
+        if deleted {
             crate::notify::csource_fanout(&st, &tenant, before, None).await;
             Ok(no_content(&tenant))
         } else {
@@ -1650,6 +1676,95 @@ mod csi_tests {
         );
     }
 
+    /// A delete holds the registration write lock, as create and update do:
+    /// an update's read-back and mirror write cannot interleave with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_registration_delete_waits_for_the_write_lock() {
+        let st = crate::state::AppState::new("me".into());
+        let tenant = antares_model::TenantId::new("default").expect("tenant");
+        let id = "urn:ngsi-ld:ContextSourceRegistration:locked";
+        st.store
+            .create(
+                &tenant,
+                Kind::Registration,
+                id,
+                json!({"id": id, "type": "ContextSourceRegistration",
+                    "endpoint": "http://peer:9090",
+                    "information": [{"entities": [{"type": "Vehicle"}]}]}),
+            )
+            .await
+            .expect("seed");
+        let held = registration_write_lock(&tenant).await;
+        let st2 = st.clone();
+        let del = tokio::spawn(async move {
+            delete_registration(
+                State(st2),
+                Path(id.to_owned()),
+                CleanParams(std::collections::HashMap::new()),
+                HeaderMap::new(),
+            )
+            .await
+            .status()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!del.is_finished(), "the delete ran past a held write lock");
+        drop(held);
+        assert_eq!(del.await.expect("task"), StatusCode::NO_CONTENT);
+    }
+
+    /// 4.3.6.3: each EntityInfo of a new proxied registration is checked
+    /// on its own: the id one of them names does not narrow another's type.
+    #[tokio::test]
+    async fn every_entity_info_of_a_proxied_registration_is_checked_on_its_own() {
+        let st = crate::state::AppState::new("me".into());
+        let tenant = antares_model::TenantId::new("default").expect("tenant");
+        let ctx = st.loader.core();
+        let mk = |id: &str, mode: &str, entities: Value| {
+            let doc = json!({
+                "id": id,
+                "type": "ContextSourceRegistration",
+                "endpoint": "http://peer:9090",
+                "mode": mode,
+                "information": [{"entities": entities, "propertyNames": ["speed"]}]
+            });
+            normalize_registration(doc.as_object().unwrap(), &ctx, false).expect("valid reg")
+        };
+        let seeded = mk(
+            "urn:ngsi-ld:ContextSourceRegistration:b-y",
+            "exclusive",
+            json!([{"type": "Bike", "id": "urn:ngsi-ld:Bike:y"}]),
+        );
+        st.store
+            .create(
+                &tenant,
+                Kind::Registration,
+                "urn:ngsi-ld:ContextSourceRegistration:b-y",
+                Value::Object(seeded),
+            )
+            .await
+            .expect("seed");
+        let both = mk(
+            "urn:ngsi-ld:ContextSourceRegistration:a-x-b",
+            "redirect",
+            json!([{"type": "Car", "id": "urn:ngsi-ld:Car:x"}, {"type": "Bike"}]),
+        );
+        assert!(
+            matches!(
+                check_proxied_overlap(&st, &tenant, &both, None, &ctx).await,
+                Err(NgsiError::Conflict(_))
+            ),
+            "every Bike, Bike y among them, overlaps the exclusive registration"
+        );
+        let cars = mk(
+            "urn:ngsi-ld:ContextSourceRegistration:a-x",
+            "redirect",
+            json!([{"type": "Car", "id": "urn:ngsi-ld:Car:x"}]),
+        );
+        assert!(check_proxied_overlap(&st, &tenant, &cars, None, &ctx)
+            .await
+            .is_ok());
+    }
+
     /// 4.3.6.3: "Once an exclusive Context Source Registration has been
     /// created, no further exclusive or redirect Context Source Registrations
     /// can be created for that same combination of Entity ID and Attributes"
@@ -1692,10 +1807,11 @@ mod csi_tests {
             "speed",
         );
         assert!(
-            check_proxied_overlap(&st, &tenant, &overlap_exc, None, &ctx)
-                .await
-                .is_err(),
-            "second exclusive for the same (id, attr)"
+            matches!(
+                check_proxied_overlap(&st, &tenant, &overlap_exc, None, &ctx).await,
+                Err(NgsiError::Conflict(_))
+            ),
+            "second exclusive for the same (id, attr) is a Conflict, not AlreadyExists"
         );
         let overlap_red = mk(
             "urn:ngsi-ld:ContextSourceRegistration:r1",

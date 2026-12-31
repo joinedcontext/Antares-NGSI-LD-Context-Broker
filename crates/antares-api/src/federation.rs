@@ -11,7 +11,9 @@
 //! matching is SQL over `csource_index`, never a scan of a tenant's
 //! registrations; a forwarded query is narrowed to the registration's scope
 //! (4.3.6.1 — spec-mandated, not a bug to be fixed away); and fan-out is
-//! bounded, by a semaphore, a per-source timeout and an aggregate deadline.
+//! bounded, by a semaphore, a per-source timeout and a deadline on the
+//! whole fan-out (bounds::FED_REQUEST_DEADLINE_MS), past which an unanswered
+//! source is reported as a timeout (warning 199).
 
 use crate::negotiate::*;
 use crate::paging::pct_encode;
@@ -113,10 +115,15 @@ impl FedReg {
     /// Entities — retrieveEntity implements only 5.7.1, so a query is never
     /// forwarded to a source that offers retrieveEntity alone (4.3.6.1:
     /// "Context Brokers shall respect this").
-    pub fn query_op(&self) -> Option<&'static str> {
-        ["queryEntity", "queryBatch"]
-            .into_iter()
-            .find(|op| self.supports(op))
+    ///
+    /// Of the two, the source is asked with the one the client used: Table
+    /// 9.2-1 of TS 104 175 has queryBatch for "batch entity queries only".
+    pub fn query_op(&self, batch: bool) -> Option<&'static str> {
+        let ops = match batch {
+            true => ["queryBatch", "queryEntity"],
+            false => ["queryEntity", "queryBatch"],
+        };
+        ops.into_iter().find(|op| self.supports(op))
     }
     /// 4.3.6.1: the registration's EntityInfo constraints gate which payload
     /// ITEMS a distributed write may carry — an item whose present id/type
@@ -375,12 +382,15 @@ pub fn ctx_link_url(headers: &HeaderMap, source: &Value) -> String {
         // 5.5.7/6.3.5 fidelity: an inline @context has no dereferenceable
         // URL — serialize it so forward() can embed it in the body as
         // application/ld+json instead of dropping the term mappings.
-        Value::Array(a) if a.iter().any(|e| !e.is_string()) => {
+        // An array of several URLs is inline as well: a Link names ONE
+        // @context (6.3.5), so naming only the first would expand the
+        // remaining terms to other IRIs at the Context Source.
+        Value::Array(a) if a.len() > 1 || a.iter().any(|e| !e.is_string()) => {
             serde_json::to_string(source).unwrap_or_else(|_| antares_jsonld::CORE_CONTEXT.into())
         }
         Value::Array(a) => a
-            .iter()
-            .find_map(|e| e.as_str())
+            .first()
+            .and_then(Value::as_str)
             .unwrap_or(antares_jsonld::CORE_CONTEXT)
             .to_owned(),
         Value::Object(_) => {
@@ -417,10 +427,7 @@ async fn reg_docs(
     let types: Option<Vec<String>> = spec
         .types
         .as_ref()
-        .filter(|ts| {
-            !ts.iter()
-                .any(|t| t.contains([',', ';', '|', '(', ')', '*']))
-        })
+        .filter(|ts| !ts.iter().any(|t| crate::entities::is_type_selection(t)))
         .map(|ts| ts.iter().map(|t| ctx.expand_key(t)).collect());
     // The id dimension is dropped whenever the query ALSO carries an
     // idPattern: `entity_info_matches` lets a registration's own entity id
@@ -487,11 +494,11 @@ fn reg_candidate<'a>(
         }
     }
     // 5.2.9 location + 4.3.6.1: a geo-scoped registration is only consulted
-    // when the query's geo filter matches its geometry; a registration
+    // when its geometry may hold a match for the query's geo filter; a registration
     // without `location` is unconstrained.
     if let Some(gq) = &spec.geo {
         if let Some(geom) = doc.get("location") {
-            if !gq.matches_geometry(geom) {
+            if !gq.may_match_in(geom) {
                 return None;
             }
         }
@@ -547,26 +554,8 @@ pub async fn matching_regs(
         .iter()
         .filter_map(|doc| {
             let infos = reg_candidate(doc, spec, ctx, &seen)?;
-            let alias = doc
-                .get("contextSourceAlias")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let endpoint = endpoint_base(doc.get("endpoint").and_then(Value::as_str)?);
-            let mode = doc
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("inclusive")
-                .to_owned();
-            let ops = doc
-                .get("operations")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_else(|| vec![DEFAULT_OPERATION_GROUP.into()]);
+            // a registration without an endpoint names no source to ask
+            doc.get("endpoint").and_then(Value::as_str)?;
             let mut attrs: Option<Vec<String>> = Some(Vec::new());
             let mut ent_ids = Vec::new();
             let mut ent_types = Vec::new();
@@ -615,34 +604,17 @@ pub async fn matching_regs(
             if any_type {
                 ent_types.clear();
             }
-            let tenant = doc.get("tenant").and_then(Value::as_str).map(str::to_owned);
-            let csi = csi_of(doc);
+            // the source itself (endpoint, mode, operations, tenant, alias,
+            // csi, localOnly, management) is read where every caller reads
+            // it; only the scope comes from the infos that matched
+            let id = doc.get("id").and_then(Value::as_str).unwrap_or_default();
             Some(FedReg {
-                reg_id: doc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                endpoint,
-                mode,
-                ops,
                 attrs,
                 ent_ids,
                 ent_types,
                 ent_patterns,
                 ent_unrestricted,
-                tenant,
-                alias,
-                csi,
-                local_only: local_only_of(doc),
-                timeout_ms: doc
-                    .get("management")
-                    .and_then(|m| m.get("timeout"))
-                    .and_then(Value::as_u64),
-                cooldown_ms: doc
-                    .get("management")
-                    .and_then(|m| m.get("cooldown"))
-                    .and_then(Value::as_u64),
+                ..fed_reg_of(id, doc)
             })
         })
         .collect();
@@ -829,17 +801,80 @@ fn has_reg_context(reg: &FedReg) -> bool {
 /// `ordering` parameter is a 400 outside local scope, 5.7.2.4). Results
 /// return in registration order so warning and merge processing stay
 /// deterministic. Concurrency per request is bounded by
-/// bounds::MAX_FED_FANOUT.
-async fn fan_out<I, T, F, Fut>(items: Vec<I>, per_item: F) -> Vec<T>
+/// bounds::MAX_FED_FANOUT, and the whole fan-out by
+/// bounds::FED_REQUEST_DEADLINE_MS: a source not answered by then is
+/// answered as a timed-out forward (Table 6.3.17-1 warning 199).
+async fn fan_out<T, F, Fut>(items: Vec<FedReg>, per_item: F) -> Vec<T>
 where
-    F: FnMut(I) -> Fut,
+    T: TimedOut,
+    F: FnMut(FedReg) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let budget = u64::try_from(crate::bounds::FED_REQUEST_DEADLINE_MS)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(crate::state::slow_factor());
+    fan_out_within(items, u32::try_from(budget).unwrap_or(u32::MAX), per_item).await
+}
+
+/// [`fan_out`] under a budget of `budget_ms` for the whole fan-out: each
+/// source gets what is left of it when its turn comes.
+async fn fan_out_within<T, F, Fut>(items: Vec<FedReg>, budget_ms: u32, mut per_item: F) -> Vec<T>
+where
+    T: TimedOut,
+    F: FnMut(FedReg) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
     use futures_util::StreamExt;
-    futures_util::stream::iter(items.into_iter().map(per_item))
-        .buffered(*crate::bounds::MAX_FED_FANOUT)
-        .collect()
-        .await
+    // Clock rule: std Instant panics on wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = std::time::Instant::now();
+    #[cfg(target_arch = "wasm32")]
+    let started = web_time::Instant::now();
+    futures_util::stream::iter(items.into_iter().map(move |reg| {
+        let kept = reg.clone();
+        let fut = per_item(reg);
+        async move {
+            let spent = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            match within(budget_ms.saturating_sub(spent), fut).await {
+                Some(t) => t,
+                None => T::timed_out(kept),
+            }
+        }
+    }))
+    .buffered(*crate::bounds::MAX_FED_FANOUT)
+    .collect()
+    .await
+}
+
+/// A fan-out result for a source the request deadline cut: the answer of a
+/// forward that timed out (504, no body, no warnings of its own).
+trait TimedOut {
+    fn timed_out(reg: FedReg) -> Self;
+}
+
+impl TimedOut for (FedReg, u16, Value) {
+    fn timed_out(reg: FedReg) -> Self {
+        (reg, 504, Value::Null)
+    }
+}
+
+impl<A: Default> TimedOut for (FedReg, u16, Value, Vec<String>, A) {
+    fn timed_out(reg: FedReg) -> Self {
+        (reg, 504, Value::Null, Vec::new(), A::default())
+    }
+}
+
+impl<A: Default, B: Default> TimedOut for (FedReg, u16, Value, Vec<String>, A, B) {
+    fn timed_out(reg: FedReg) -> Self {
+        (
+            reg,
+            504,
+            Value::Null,
+            Vec::new(),
+            A::default(),
+            B::default(),
+        )
+    }
 }
 
 /// 6.6 Entity Attribute and 6.7 Entity Attribute Instance name one Attribute
@@ -991,6 +1026,8 @@ pub struct BuiltForward<'a> {
     tenant: &'a TenantId,
     reg: &'a FedReg,
     subject: HeaderMap,
+    /// The registered @context the forward was switched to (4.3.6.6).
+    answered_in: Option<std::sync::Arc<Context>>,
 }
 
 impl BuiltForward<'_> {
@@ -1117,14 +1154,95 @@ pub async fn forward(
     ctx_url: &str,
     body: Option<Value>,
 ) -> ForwardAnswer {
-    // Process-wide slot first (bounds::MAX_FED_INFLIGHT): the buffers and
-    // connections below exist only while a slot is held.
-    let _slot = crate::bounds::FED_INFLIGHT.acquire().await;
+    forward_in(st, method, url, query, headers, tenant, reg, ctx_url, body)
+        .await
+        .0
+}
+
+/// [`forward`], and the @context its answer is in when that is not the
+/// request's own: a forward 4.3.6.6 switched to the registered
+/// `jsonldContext` is answered in that context's terms, so a read expands
+/// the answer with it (`None`: with the request's).
+#[allow(clippy::too_many_arguments)] // mirrors the wire: one param per forwarded request part
+pub(crate) async fn forward_in(
+    st: &AppState,
+    method: reqwest::Method,
+    url: String,
+    query: &[(String, String)],
+    headers: &HeaderMap,
+    tenant: &TenantId,
+    reg: &FedReg,
+    ctx_url: &str,
+    body: Option<Value>,
+) -> (ForwardAnswer, Option<std::sync::Arc<Context>>) {
+    let (answer, answered_in, _) =
+        forward_counted(st, method, url, query, headers, tenant, reg, ctx_url, body).await;
+    (answer, answered_in)
+}
+
+/// GET `path` under the API root of one source: the registration it was asked
+/// through, then [`forward_in`]'s answer.
+async fn read_source(
+    st: &AppState,
+    reg: FedReg,
+    path: &str,
+    query: &[(String, String)],
+    headers: &HeaderMap,
+    tenant: &TenantId,
+    ctx_url: &str,
+) -> (
+    FedReg,
+    u16,
+    Value,
+    Vec<String>,
+    Option<std::sync::Arc<Context>>,
+) {
+    let url = format!("{}/ngsi-ld/v1/{path}", reg.endpoint);
+    let ((status, body, warnings), actx) = forward_in(
+        st,
+        reqwest::Method::GET,
+        url,
+        query,
+        headers,
+        tenant,
+        &reg,
+        ctx_url,
+        None,
+    )
+    .await;
+    (reg, status, body, warnings, actx)
+}
+
+/// [`forward_in`], and the `NGSILD-Results-Count` (6.3.13) the source
+/// answered, when it answered one over HTTP.
+#[allow(clippy::too_many_arguments)] // mirrors the wire: one param per forwarded request part
+async fn forward_counted(
+    st: &AppState,
+    method: reqwest::Method,
+    url: String,
+    query: &[(String, String)],
+    headers: &HeaderMap,
+    tenant: &TenantId,
+    reg: &FedReg,
+    ctx_url: &str,
+    body: Option<Value>,
+) -> (
+    ForwardAnswer,
+    Option<std::sync::Arc<Context>>,
+    Option<usize>,
+) {
     let built = build_forward(st, method, url, query, headers, tenant, reg, ctx_url, body).await;
+    let answered_in = built.answered_in.clone();
+    // Process-wide slot (bounds::MAX_FED_INFLIGHT) around the send only: the
+    // connection and the answer's buffer exist only while a slot is held,
+    // and building the forward (an @context resolution among it) holds none.
+    let _slot = crate::bounds::FED_INFLIGHT.acquire().await;
     if let Some(answer) = ask_transport(st, &built).await {
-        return answer;
+        return (answer, answered_in, None);
     }
-    send_http(st, built).await
+    let mut count = None;
+    let answer = send_http(st, built, &mut count).await;
+    (answer, answered_in, count)
 }
 
 /// The forward through the registered transport, or `None` when there is
@@ -1142,6 +1260,222 @@ async fn ask_transport(st: &AppState, built: &BuiltForward<'_>) -> Option<Forwar
     warnings.truncate(crate::bounds::MAX_PEER_WARNINGS);
     note_forward(st, tenant, reg, (200..300).contains(&status)).await;
     Some((status, body, warnings))
+}
+
+/// Most full pages of one Context Source a distributed query reads. The
+/// merge (4.3.6.1) and the client's page are formed here, so a source is
+/// read past its own page size; this ceiling bounds what one source can
+/// make one query hold.
+const FED_QUERY_PAGES: usize = 10;
+
+/// The bytes one distributed read holds of its Context Sources' answers:
+/// every page of every source draws on it, so what the merge holds stays
+/// within the answer one request buffers (`AppState::max_answer_bytes`).
+struct FedBudget(std::sync::atomic::AtomicUsize);
+
+impl FedBudget {
+    fn new(bytes: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(bytes))
+    }
+
+    /// Takes `n` bytes, or nothing when fewer are left.
+    fn take(&self, n: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0
+            .try_update(SeqCst, SeqCst, |left| left.checked_sub(n))
+            .is_ok()
+    }
+}
+
+/// The size of `v` serialized, without holding the serialization.
+fn json_len(v: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    // writing into a counter cannot fail, and a Value always serializes
+    let _ = serde_json::to_writer(&mut n, v);
+    n.0
+}
+
+/// How [`forward_pages`] reads one Context Source.
+struct PageRead<'b> {
+    /// The page size the source is asked for.
+    page: usize,
+    /// The matches the client's page can draw from the source
+    /// (`usize::MAX`: all of them).
+    need: usize,
+    /// The count is asked: the source is asked for its own, and read only
+    /// up to `need` when it answers one; otherwise it is read whole.
+    count: bool,
+    /// The request's bytes, shared by every source.
+    budget: &'b FedBudget,
+}
+
+/// What [`forward_pages`] learned beside the Entities it read.
+#[derive(Default)]
+struct PagesRead {
+    /// The read stopped at the page ceiling or the byte budget while the
+    /// source still had matches: the merge lacks some of them.
+    cut: bool,
+    /// The matches the source counted (6.3.13) that were not read.
+    unread: usize,
+}
+
+/// The page size a distributed query asks a Context Source for, and how
+/// many matches of that source it reads: what the client's page can draw
+/// from it (offset + limit, one more to know a next page exists, every id
+/// the request names), or all of them when the filters are applied here
+/// rather than at the source (5.7.2.4 split entities, a registered
+/// jsonldContext). With `counted` a request for the count asks the source
+/// for its own count; without it the count needs every match read. The
+/// page ceiling ([`FED_QUERY_PAGES`]) and the byte budget bound the read.
+fn fed_read_bounds<'b>(
+    st: &AppState,
+    params: &HashMap<String, String>,
+    filters_pushed: bool,
+    counted: bool,
+    budget: &'b FedBudget,
+) -> PageRead<'b> {
+    let page = st.max_limit.max(1);
+    let num = |k: &str, d: usize| params.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let count = params.get("count").map(String::as_str) == Some("true");
+    let need = if !filters_pushed || (count && !counted) {
+        usize::MAX
+    } else {
+        let ids = params.get("id").map_or(0, |l| l.split(',').count());
+        num("offset", 0)
+            .saturating_add(num("limit", st.default_limit))
+            .saturating_add(1)
+            .max(ids)
+    };
+    PageRead {
+        page,
+        need,
+        count: count && counted && filters_pushed,
+        budget,
+    }
+}
+
+/// A forwarded read that pages the Context Source: 5.7.2.4 merges every
+/// source's matches before the client's page is cut, so a source's answer
+/// is read past its own default page, `page` at a time, until it runs out
+/// or `need` matches arrived. The answer is the first page's status with
+/// every page's Entities; a later page that fails keeps what arrived and
+/// adds its own warning. One source is read up to
+/// ANTARES_MAX_FED_RESPONSE_BYTES over all its pages and every source draws
+/// on the request's budget: a page past either is not kept and the read
+/// stops, reported as cut.
+#[allow(clippy::too_many_arguments)] // mirrors the wire: one param per forwarded request part
+async fn forward_pages(
+    st: &AppState,
+    method: reqwest::Method,
+    url: String,
+    query: &[(String, String)],
+    headers: &HeaderMap,
+    tenant: &TenantId,
+    reg: &FedReg,
+    ctx_url: &str,
+    body: Option<Value>,
+    read: PageRead<'_>,
+) -> (ForwardAnswer, Option<std::sync::Arc<Context>>, PagesRead) {
+    let page = read.page;
+    let cap = page.saturating_mul(FED_QUERY_PAGES);
+    let per_source = *crate::bounds::MAX_FED_RESPONSE_BYTES;
+    let mut need = read.need;
+    let mut counted: Option<usize> = None;
+    let mut held = 0usize;
+    let mut got: Vec<Value> = Vec::new();
+    let mut warns: Vec<String> = Vec::new();
+    let mut first: Option<(u16, Option<std::sync::Arc<Context>>)> = None;
+    let mut offset = 0usize;
+    let mut cut = false;
+    loop {
+        let want = need.min(cap);
+        let lim = page.min(want.saturating_sub(got.len())).max(1);
+        let mut q = query.to_vec();
+        q.push(("limit".into(), lim.to_string()));
+        if offset > 0 {
+            q.push(("offset".into(), offset.to_string()));
+        }
+        if read.count && first.is_none() {
+            q.push(("count".into(), "true".into()));
+        }
+        let ((status, answer, w), actx, total) = forward_counted(
+            st,
+            method.clone(),
+            url.clone(),
+            &q,
+            headers,
+            tenant,
+            reg,
+            ctx_url,
+            body.clone(),
+        )
+        .await;
+        warns.extend(w);
+        let size = json_len(&answer);
+        let items = match answer {
+            Value::Array(items) if (200..300).contains(&status) => items,
+            other => {
+                if first.is_none() {
+                    return ((status, other, warns), actx, PagesRead::default());
+                }
+                if let Some((code, text)) = read_warning(status, &other) {
+                    warns.push(warning(code, &alias_for(&st.host_alias, tenant), text));
+                }
+                break;
+            }
+        };
+        if read.count && first.is_none() {
+            // a source that does not count is read whole for the count
+            match total {
+                Some(n) => counted = Some(n),
+                None => need = usize::MAX,
+            }
+        }
+        first.get_or_insert((status, actx));
+        let n = items.len();
+        held = held.saturating_add(size);
+        if held > per_source || !read.budget.take(size) {
+            cut = true;
+            break;
+        }
+        got.extend(items);
+        if n != lim {
+            break;
+        }
+        if got.len() >= want {
+            cut = need > cap;
+            break;
+        }
+        offset = offset.saturating_add(n);
+    }
+    let (status, actx) = first.unwrap_or((200, None));
+    let unread = counted.map_or(0, |n| n.saturating_sub(got.len()));
+    (
+        (status, Value::Array(got), warns),
+        actx,
+        PagesRead { cut, unread },
+    )
+}
+
+/// 6.3.17 for a source [`forward_pages`] stopped reading at its page
+/// ceiling or byte budget: the merged answer lacks some of its matches, and
+/// the client is told.
+fn cut_warning(st: &AppState, tenant: &TenantId) -> String {
+    warning(
+        199,
+        &alias_for(&st.host_alias, tenant),
+        "the registration endpoint holds more matches than one distributed query reads",
+    )
 }
 
 /// The request one forward sends: the 4.3.6.6 processing, the headers and
@@ -1178,10 +1512,12 @@ async fn build_forward<'a>(
     // "jsonldContext": recompact payload and term-bearing query parameters
     // with the registered context, forward THAT context, Content-Type
     // application/json, no @context member in the payload. Entity-shaped
-    // bodies only — a POST-query body has no entity terms to recompact; if
-    // either context fails to load the forward degrades to the original
-    // context rather than sending terms compacted against the wrong one.
+    // bodies only — a POST-query body is not translated and so keeps the
+    // original context; if either context fails to load the forward
+    // degrades to the original context rather than sending terms compacted
+    // against the wrong one.
     let mut link_ctx: String = ctx_url.to_owned();
+    let mut answered_in = None;
     let mut query: Vec<(String, String)> = query.to_vec();
     // 4.3.6.4: "a binding-specific mechanism to request operations only on
     // the registered endpoint itself" — a localOnly registration (5.2.9)
@@ -1270,8 +1606,12 @@ async fn build_forward<'a>(
                     None => can_switch = false,
                 },
                 Some(v) => match v.as_object() {
-                    // a 5.2.23 Query body carries no entity terms to recompact
-                    Some(o) if o.get("type").and_then(Value::as_str) == Some("Query") => {}
+                    // A 5.2.23 Query body names terms too (entities[].type,
+                    // attrs, geoQ.geoproperty, q) and has no translation
+                    // here, so it travels in the @context its terms are in.
+                    Some(o) if o.get("type").and_then(Value::as_str) == Some("Query") => {
+                        can_switch = false;
+                    }
                     Some(o) => {
                         let opts = antares_jsonld::ExpandOpts {
                             fragment: o.get("id").is_none(),
@@ -1321,6 +1661,7 @@ async fn build_forward<'a>(
                     }
                 }
                 link_ctx = reg_ctx_url.to_owned();
+                answered_in = Some(target);
             } else {
                 tracing::warn!(
                     "payload could not be expressed in the registered jsonldContext \
@@ -1416,15 +1757,12 @@ async fn build_forward<'a>(
             && csi_get("jsonldContext").is_none();
         if let Some(ic) = &inline_ctx {
             // inline request @context: the only lossless carrier is the
-            // body itself, as application/ld+json (5.5.7/6.3.5).
-            if let Some(o) = b.as_object_mut() {
-                o.insert("@context".into(), ic.clone());
-            }
+            // body itself, as application/ld+json (5.5.7/6.3.5) — in every
+            // entry of a batch array, each of which is read on its own
+            set_body_context(&mut b, ic);
             sent.push(("Content-Type".into(), "application/ld+json".into()));
         } else if want_ld {
-            if let Some(o) = b.as_object_mut() {
-                o.insert("@context".into(), Value::String(link_ctx.clone()));
-            }
+            set_body_context(&mut b, &Value::String(link_ctx.clone()));
             sent.push(("Content-Type".into(), "application/ld+json".into()));
         } else {
             sent.push(("Content-Type".into(), "application/json".into()));
@@ -1449,12 +1787,17 @@ async fn build_forward<'a>(
         tenant,
         reg,
         subject,
+        answered_in,
     }
 }
 
 /// One forward over HTTP: the egress policy, the breaker and the cooldown
 /// first, then the request `built` describes.
-async fn send_http(st: &AppState, built: BuiltForward<'_>) -> ForwardAnswer {
+async fn send_http(
+    st: &AppState,
+    built: BuiltForward<'_>,
+    count: &mut Option<usize>,
+) -> ForwardAnswer {
     let BuiltForward {
         method,
         url,
@@ -1552,6 +1895,11 @@ async fn send_http(st: &AppState, built: BuiltForward<'_>) -> ForwardAnswer {
                         crate::bounds::MAX_PEER_WARNINGS
                     );
                 }
+                *count = resp
+                    .headers()
+                    .get("NGSILD-Results-Count")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse().ok());
                 let body = read_body_capped(resp).await;
                 (status, body, peer_warnings)
             }
@@ -1727,6 +2075,16 @@ fn csi_of(reg: &Value) -> Vec<(String, String)> {
 
 /// A registration's endpoint without a trailing `/` or the API root it may name
 /// (`…/ngsi-ld/v1`), so a forward URL never doubles the prefix (IOP fixtures).
+/// A 5.2.34 `management` timeout or cooldown in milliseconds. The member is
+/// a Number greater than 0, which registration admits fractional; rounded up
+/// to whole milliseconds, never read as absent (no cooldown, the default
+/// timeout) for being fractional.
+fn management_ms(reg: &Value, key: &str) -> Option<u64> {
+    let ms = reg.get("management")?.get(key)?.as_f64()?;
+    // registration admits only finite values above 0; the cast saturates
+    (ms.is_finite() && ms > 0.0).then(|| ms.ceil() as u64)
+}
+
 pub(crate) fn endpoint_base(endpoint: &str) -> String {
     let e = endpoint.trim_end_matches('/');
     e.strip_suffix("/ngsi-ld/v1").unwrap_or(e).to_owned()
@@ -1772,14 +2130,8 @@ pub(crate) fn fed_reg_of(reg_id: &str, reg: &Value) -> FedReg {
         // registration view from this function.
         csi: csi_of(reg),
         local_only: local_only_of(reg),
-        timeout_ms: reg
-            .get("management")
-            .and_then(|m| m.get("timeout"))
-            .and_then(Value::as_u64),
-        cooldown_ms: reg
-            .get("management")
-            .and_then(|m| m.get("cooldown"))
-            .and_then(Value::as_u64),
+        timeout_ms: management_ms(reg, "timeout"),
+        cooldown_ms: management_ms(reg, "cooldown"),
     }
 }
 
@@ -1843,34 +2195,19 @@ pub async fn fed_retrieve_temporal(
         // 4.5.5.3 recency arbitration
         let mut query = temporal_window(params);
         query.extend(scope_attrs(&reg, ctx));
-        let (status, body, peer_warns) = forward(
-            st,
-            reqwest::Method::GET,
-            format!(
-                "{}/ngsi-ld/v1/temporal/entities/{}",
-                reg.endpoint,
-                path_segment(id)
-            ),
-            &query,
-            headers,
-            tenant,
-            &reg,
-            ctx_url,
-            None,
-        )
-        .await;
-        (reg, status, body, peer_warns)
+        let path = format!("temporal/entities/{}", path_segment(id));
+        read_source(st, reg, &path, &query, headers, tenant, ctx_url).await
     })
     .await;
     let mut out = Vec::new();
-    for (reg, status, body, peer_warns) in fetched {
+    for (reg, status, body, peer_warns, actx) in fetched {
         if !usable_payload(st, tenant, status, &body, peer_warns, warnings) {
             continue;
         }
         if body.get("id").and_then(Value::as_str) != Some(id) {
             continue;
         }
-        match import_temporal(&body, &reg, ctx) {
+        match import_temporal(&body, &reg, actx.as_deref().unwrap_or(ctx)) {
             Some(doc) => out.push((reg.mode == "auxiliary", doc)),
             None => warnings.push(warning(
                 111,
@@ -1907,10 +2244,7 @@ fn push_down_expires(doc: &mut Value) {
         return;
     };
     for (k, v) in o.iter_mut() {
-        if matches!(
-            k.as_str(),
-            "id" | "type" | "scope" | "expiresAt" | "createdAt" | "modifiedAt" | "deletedAt"
-        ) {
+        if antares_model::is_meta(k) {
             continue;
         }
         let Some(instances) = v.as_array_mut() else {
@@ -2042,16 +2376,16 @@ pub async fn fed_retrieve(
         .collect();
     let fetched = fan_out(regs, move |reg| async move {
         let Some(op) = reg.read_op() else {
-            return (reg, 0, Value::Null, Vec::new());
+            return (reg, 0, Value::Null, Vec::new(), None);
         };
         // sysAttrs on every forwarded read: conflicting instances resolve by
         // most recent observedAt/modifiedAt (4.5.5.3) — without the remote
         // modifiedAt the winner would be arrival order, i.e. indeterminate.
         let mut query: Vec<(String, String)> = vec![("options".into(), "sysAttrs".into())];
         query.extend(scope_attrs(&reg, ctx));
-        let (status, body, peer_warns) = match op {
+        let ((status, body, peer_warns), actx) = match op {
             "retrieveEntity" => {
-                forward(
+                forward_in(
                     st,
                     reqwest::Method::GET,
                     format!("{}/ngsi-ld/v1/entities/{}", reg.endpoint, path_segment(id)),
@@ -2072,7 +2406,7 @@ pub async fn fed_retrieve(
                     .unwrap_or_else(|| "*".into());
                 query.push(("type".into(), t));
                 query.push(("id".into(), id.to_owned()));
-                forward(
+                forward_in(
                     st,
                     reqwest::Method::GET,
                     format!("{}/ngsi-ld/v1/entities", reg.endpoint),
@@ -2092,7 +2426,7 @@ pub async fn fed_retrieve(
                     sel.insert("type".into(), Value::String(ctx.compact_iri(t)));
                 }
                 sel.insert("id".into(), Value::String(id.to_owned()));
-                forward(
+                forward_in(
                     st,
                     reqwest::Method::POST,
                     format!("{}/ngsi-ld/v1/entityOperations/query", reg.endpoint),
@@ -2106,12 +2440,12 @@ pub async fn fed_retrieve(
                 .await
             }
         };
-        (reg, status, body, peer_warns)
+        (reg, status, body, peer_warns, actx)
     })
     .await;
     let mut out = Vec::new();
     let single = fetched.len() == 1;
-    for (reg, status, body, peer_warns) in fetched {
+    for (reg, status, body, peer_warns, actx) in fetched {
         if !usable_payload(st, tenant, status, &body, peer_warns, warnings) {
             if single && reg.is_proxy() {
                 *sole_failure = Some(Part {
@@ -2122,8 +2456,7 @@ pub async fn fed_retrieve(
                     ),
                     registration: Some(reg.reg_id.clone()),
                     proxy: true,
-                    update: None,
-                    conflict: false,
+                    ..Part::default()
                 });
             }
             continue;
@@ -2137,7 +2470,7 @@ pub async fn fed_retrieve(
             if c.get("id").and_then(Value::as_str) != Some(id) {
                 continue;
             }
-            match import_entity(c, &reg, ctx) {
+            match import_entity(c, &reg, actx.as_deref().unwrap_or(ctx)) {
                 Some(doc) => out.push((reg.mode == "auxiliary", doc)),
                 // received in time, but not a parseable NGSI-LD entity (111)
                 None => warnings.push(warning(
@@ -2182,6 +2515,169 @@ fn query_spec(ctx: &Context, params: &HashMap<String, String>) -> crate::registr
             .flatten(),
         ..Default::default()
     }
+}
+
+/// A discovery operation of 10.6, as one Context Source is asked it.
+#[derive(Clone, Copy)]
+pub(crate) enum Discovery<'a> {
+    Types { details: bool },
+    Type(&'a str),
+    Attrs { details: bool },
+    Attr(&'a str),
+}
+
+impl Discovery<'_> {
+    /// The Table 9.2-1 operation name, the path under the API root and
+    /// whether details are asked for; `None` when the registration does not
+    /// offer the operation.
+    fn request(self, reg: &FedReg, ctx: &Context) -> Option<(String, bool)> {
+        let (op, path, details) = match self {
+            Self::Types { details: true } => ("retrieveEntityTypeDetails", "types".into(), true),
+            Self::Types { details: false } => ("retrieveEntityTypes", "types".into(), false),
+            Self::Type(iri) => (
+                "retrieveEntityTypeInfo",
+                format!("types/{}", path_segment(&Self::term(iri, reg, ctx))),
+                false,
+            ),
+            // The detailed list says which types carry each Attribute, so a
+            // registration scoped to some types is asked for that one.
+            Self::Attrs { details }
+                if (details || !reg.ent_types.is_empty())
+                    && reg.supports("retrieveAttrTypeDetails") =>
+            {
+                ("retrieveAttrTypeDetails", "attributes".into(), true)
+            }
+            Self::Attrs { details: true } => return None,
+            Self::Attrs { details: false } => ("retrieveAttrTypes", "attributes".into(), false),
+            Self::Attr(iri) => (
+                "retrieveAttrTypeInfo",
+                format!("attributes/{}", path_segment(&Self::term(iri, reg, ctx))),
+                false,
+            ),
+        };
+        reg.supports(op).then_some((path, details))
+    }
+
+    /// The registrations to look among: those of the type or the Attribute
+    /// asked about, every one for the lists.
+    fn spec(self) -> crate::registry::CsrSpec {
+        let mut spec = crate::registry::CsrSpec::default();
+        match self {
+            Self::Type(iri) => spec.types = Some(vec![iri.to_owned()]),
+            Self::Attr(iri) => spec.attrs = Some(vec![iri.to_owned()]),
+            Self::Types { .. } | Self::Attrs { .. } => {}
+        }
+        spec
+    }
+
+    /// The name as this request's @context has it, or the IRI for a source
+    /// that is asked in a @context of its own.
+    fn term(iri: &str, reg: &FedReg, ctx: &Context) -> String {
+        match has_reg_context(reg) {
+            true => iri.to_owned(),
+            false => ctx.compact_iri(iri),
+        }
+    }
+}
+
+/// One Context Source's answer to a [`Discovery`].
+pub(crate) struct Discovered {
+    pub reg: FedReg,
+    pub body: Value,
+    /// Every name of the answer that is a term, with the IRI it stands for.
+    ctx: std::sync::Arc<Context>,
+}
+
+impl Discovered {
+    /// An answer in the terms of the Core @context.
+    #[cfg(test)]
+    pub fn of(reg: FedReg, body: Value) -> Self {
+        let ctx = std::sync::Arc::new(crate::repr::policy_context().clone());
+        Self { reg, body, ctx }
+    }
+
+    pub fn name(&self, v: Option<&Value>) -> Option<String> {
+        v.and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(|n| self.ctx.expand_key(n))
+    }
+
+    pub fn names(&self, v: Option<&Value>) -> Vec<String> {
+        v.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|n| self.name(Some(n)))
+            .collect()
+    }
+
+    /// The objects of the answer whose `type` is one of `kinds`.
+    pub fn elements(&self, kinds: &[&str]) -> Vec<&Map<String, Value>> {
+        let all = match &self.body {
+            Value::Array(a) => a.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        all.iter()
+            .filter_map(Value::as_object)
+            .filter(|o| {
+                o.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| kinds.contains(&t))
+            })
+            .collect()
+    }
+}
+
+/// 10.6.2: "the request can be forwarded to all Context Sources which support
+/// the respective operation according to the Context Source Registration
+/// describing them". A request that already passed this broker is answered
+/// locally, with the loop warning the other reads give.
+pub(crate) async fn fed_discovery(
+    st: &AppState,
+    tenant: &TenantId,
+    headers: &HeaderMap,
+    ctx: &std::sync::Arc<Context>,
+    what: Discovery<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Discovered>, NgsiError> {
+    let regs: Vec<FedReg> = matching_regs(st, tenant, &what.spec(), ctx, headers)
+        .await?
+        .into_iter()
+        .filter(|r| what.request(r, ctx).is_some())
+        .collect();
+    let alias = alias_for(&st.host_alias, tenant);
+    if via_loop(headers, &alias) {
+        if !regs.is_empty() {
+            warnings.push(warning(
+                199,
+                &alias,
+                "a registration loop has been detected",
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    let ctx_url = &ctx_link_url(headers, &ctx.source);
+    let fetched = fan_out(regs, move |reg| async move {
+        let Some((path, details)) = what.request(&reg, ctx) else {
+            return (reg, 0, Value::Null, Vec::new(), None);
+        };
+        let query: &[(String, String)] = match details {
+            true => &[("details".into(), "true".into())],
+            false => &[],
+        };
+        read_source(st, reg, &path, query, headers, tenant, ctx_url).await
+    })
+    .await;
+    let mut out = Vec::new();
+    for (reg, status, body, peer_warns, actx) in fetched {
+        if usable_payload(st, tenant, status, &body, peer_warns, warnings) {
+            out.push(Discovered {
+                reg,
+                body,
+                ctx: actx.unwrap_or_else(|| ctx.clone()),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Will this query actually fan out to a Context Source?
@@ -2237,6 +2733,16 @@ fn admits_import(reg: &FedReg, spec: &crate::registry::CsrSpec, id: &str) -> boo
             .is_some_and(|p| antares_ql::regex::compile(p).is_ok_and(|re| re.find(id).is_some()))
 }
 
+/// The scope gate of a fan-out answer: `c` is this source's data (4.3.6.1:
+/// a type outside the registration's EntityInfo is not, whatever the client
+/// asked for) and [`admits_import`] admits its id.
+fn in_scope(reg: &FedReg, spec: &crate::registry::CsrSpec, ctx: &Context, c: &Value) -> bool {
+    c.as_object().is_some_and(|o| reg.covers_types(o, ctx))
+        && c.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|i| admits_import(reg, spec, i))
+}
+
 /// Whether a query parameter travels on a forward. A narrowed `q` (the
 /// caller's joined with a policy's, `antares_ql::parse_narrowed_q`) can be
 /// past the caps a peer counts it with, `antares_ql::parse_q`'s; the peer's
@@ -2244,6 +2750,36 @@ fn admits_import(reg: &FedReg, spec: &crate::registry::CsrSpec, id: &str) -> boo
 /// there and how large (threat V23). Such a `q` stays home: the
 /// local re-check applies it to the aggregate (5.7.2.4, 5.7.4.4), as it
 /// does for split entities.
+/// The `type` a forward asks a Context Source for: of the types the client
+/// selected only those the registration names, and the registration's own
+/// types when the client named none (4.3.6.1 "all constraints specified in
+/// the registration shall be respected"), so a source is not asked about
+/// types it did not register. A 4.17 selection with `|`, `;` or brackets,
+/// and a registration that admits every type, keep the client's selector.
+fn forward_types(reg: &FedReg, ctx: &Context, params: &HashMap<String, String>) -> Option<String> {
+    let asked = params.get("type");
+    if reg.ent_types.is_empty() {
+        return asked.cloned();
+    }
+    let Some(sel) = asked else {
+        let own: Vec<String> = reg.ent_types.iter().map(|t| ctx.compact_iri(t)).collect();
+        return Some(own.join(","));
+    };
+    if crate::entities::is_type_expression(sel) {
+        return Some(sel.clone());
+    }
+    let keep: Vec<&str> = sel
+        .split(',')
+        .map(str::trim)
+        .filter(|t| reg.ent_types.contains(&ctx.expand_key(t)))
+        .collect();
+    Some(if keep.is_empty() {
+        sel.clone()
+    } else {
+        keep.join(",")
+    })
+}
+
 // The peer is modelled with our own caps; a peer with smaller ones
 // can still refuse the conjunction. Forward only the caller's own q then.
 fn forwardable(k: &str, v: &str) -> bool {
@@ -2258,17 +2794,51 @@ pub async fn fed_query(
     params: &HashMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(bool, Value)>, NgsiError> {
+    Ok(
+        fed_query_in(st, tenant, headers, ctx, params, warnings, false, false)
+            .await?
+            .0,
+    )
+}
+
+/// [`fed_query`] for a caller that answers the count (6.3.13): a source
+/// that counts its own matches is read only as far as the client's page
+/// needs, and the second value is the matches the sources counted but were
+/// not read, for the caller to add to its count.
+pub(crate) async fn fed_query_counted(
+    st: &AppState,
+    tenant: &TenantId,
+    headers: &HeaderMap,
+    ctx: &Context,
+    params: &HashMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<(bool, Value)>, usize), NgsiError> {
+    fed_query_in(st, tenant, headers, ctx, params, warnings, true, false).await
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors the wire: one param per forwarded request part
+pub(crate) async fn fed_query_in(
+    st: &AppState,
+    tenant: &TenantId,
+    headers: &HeaderMap,
+    ctx: &Context,
+    params: &HashMap<String, String>,
+    warnings: &mut Vec<String>,
+    counted: bool,
+    batch: bool,
+) -> Result<(Vec<(bool, Value)>, usize), NgsiError> {
     let spec = query_spec(ctx, params);
     let ctx_url = ctx_link_url(headers, &ctx.source);
     let ctx_url = &ctx_url;
     let regs: Vec<FedReg> = matching_regs(st, tenant, &spec, ctx, headers)
         .await?
         .into_iter()
-        .filter(|r| r.query_op().is_some())
+        .filter(|r| r.query_op(batch).is_some())
         .collect();
+    let budget = &FedBudget::new(st.max_answer_bytes);
     let fetched = fan_out(regs, move |reg| async move {
-        let Some(op) = reg.query_op() else {
-            return (reg, 0, Value::Null, Vec::new());
+        let Some(op) = reg.query_op(batch) else {
+            return (reg, 0, Value::Null, Vec::new(), None, PagesRead::default());
         };
         // The forwarded selection is decided ONCE and then rendered either as
         // query parameters (Query Entities, 5.7.2) or as a Query body
@@ -2319,9 +2889,11 @@ pub async fn fed_query(
                 .filter(|v| forwardable(k, v))
                 .map(String::to_owned)
         };
-        let (status, body, peer_warns) = if op == "queryBatch" {
+        let read = fed_read_bounds(st, params, push_filters, counted, budget);
+        let types = forward_types(&reg, ctx, params);
+        let ((status, body, peer_warns), actx, pages) = if op == "queryBatch" {
             let mut sel = Map::new();
-            if let Some(t) = params.get("type") {
+            if let Some(t) = &types {
                 sel.insert("type".into(), Value::String(t.clone()));
             }
             match &ids {
@@ -2373,7 +2945,7 @@ pub async fn fed_query(
             if !geo.is_empty() {
                 q_body.insert("geoQ".into(), Value::Object(geo));
             }
-            forward(
+            forward_pages(
                 st,
                 reqwest::Method::POST,
                 format!("{}/ngsi-ld/v1/entityOperations/query", reg.endpoint),
@@ -2383,11 +2955,12 @@ pub async fn fed_query(
                 &reg,
                 ctx_url,
                 Some(Value::Object(q_body)),
+                read,
             )
             .await
         } else {
             let mut query: Vec<(String, String)> = vec![("options".into(), "sysAttrs".into())];
-            if let Some(t) = params.get("type") {
+            if let Some(t) = &types {
                 query.push(("type".into(), t.clone()));
             }
             // Table 6.4.3.2-1, and 5.2.33 for the body rendering below:
@@ -2417,7 +2990,7 @@ pub async fn fed_query(
                     query.push((k.into(), v));
                 }
             }
-            forward(
+            forward_pages(
                 st,
                 reqwest::Method::GET,
                 format!("{}/ngsi-ld/v1/entities", reg.endpoint),
@@ -2427,28 +3000,30 @@ pub async fn fed_query(
                 &reg,
                 ctx_url,
                 None,
+                read,
             )
             .await
         };
-        (reg, status, body, peer_warns)
+        (reg, status, body, peer_warns, actx, pages)
     })
     .await;
     let mut out = Vec::new();
-    for (reg, status, body, peer_warns) in fetched {
+    let mut unread = 0usize;
+    for (reg, status, body, peer_warns, actx, pages) in fetched {
         if !usable_payload(st, tenant, status, &body, peer_warns, warnings) {
             continue;
         }
+        unread = unread.saturating_add(pages.unread);
+        if pages.cut {
+            warnings.push(cut_warning(st, tenant));
+        }
         if let Value::Array(a) = &body {
-            // Scope gate — see admits_import.
-            for c in a.iter().filter(|c| {
-                // 4.3.6.1: a type outside the registration's EntityInfo is
-                // not this source's data, whatever the client asked for
-                c.as_object().is_some_and(|o| reg.covers_types(o, ctx))
-                    && c.get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|i| admits_import(&reg, &spec, i))
-            }) {
-                match import_entity(c, &reg, ctx) {
+            // Scope gate — see in_scope.
+            for c in a
+                .iter()
+                .filter(|c| in_scope(&reg, &spec, actx.as_deref().unwrap_or(ctx), c))
+            {
+                match import_entity(c, &reg, actx.as_deref().unwrap_or(ctx)) {
                     Some(doc) => out.push((reg.mode == "auxiliary", doc)),
                     None => warnings.push(warning(
                         111,
@@ -2459,7 +3034,7 @@ pub async fn fed_query(
             }
         }
     }
-    Ok(out)
+    Ok((out, unread))
 }
 
 /// 5.14.4.4 / 5.14.5.4: forward EntityMap creation to matching registrations
@@ -2496,10 +3071,22 @@ pub(crate) async fn fed_entity_maps(
     let held_back = &held_back;
     let fetched = fan_out(regs, move |reg| async move {
         let mut query: Vec<(String, String)> = Vec::new();
+        query.extend(forward_types(&reg, ctx, params).map(|t| ("type".into(), t)));
+        // 4.3.6.1, as fed_query narrows them: only the ids this
+        // registration can match, and its own attribute scope
+        if let Some(ids) = params.get("id") {
+            let keep: Vec<&str> = ids
+                .split(',')
+                .map(str::trim)
+                .filter(|i| reg.can_match_id(i))
+                .collect();
+            if keep.is_empty() {
+                return (reg, 404, Value::Null);
+            }
+            query.push(("id".into(), keep.join(",")));
+        }
         for k in [
-            "id",
             "idPattern",
-            "type",
             "timerel",
             "timeAt",
             "endTimeAt",
@@ -2510,9 +3097,16 @@ pub(crate) async fn fed_entity_maps(
             }
         }
         query.extend(instance_cap(params));
-        if !split {
+        if let Some(a) = scope_attrs(&reg, ctx) {
+            query.push(a);
+        } else if let Some(a) = params.get("attrs").filter(|_| !split) {
+            query.push(("attrs".into(), a.clone()));
+        }
+        // q/scopeQ terms cannot be recompacted into a registered
+        // jsonldContext (4.3.6.6): they stay home there, as for split
+        // entities
+        if !split && !has_reg_context(&reg) {
             for k in [
-                "attrs",
                 "q",
                 "georel",
                 "geometry",
@@ -2552,10 +3146,17 @@ pub(crate) async fn fed_entity_maps(
     })
     .await;
     let mut out = Vec::new();
-    for (reg, status, body) in fetched {
-        if (200..300).contains(&status) && body.get("entityMap").is_some() {
-            out.push((reg.reg_id.clone(), body));
+    for (reg, status, mut body) in fetched {
+        if !(200..300).contains(&status) {
+            continue;
         }
+        // 4.3.6.1: an id the registration cannot provide, and the query did
+        // not name, is not imported from the peer's map
+        let Some(ids) = body.get_mut("entityMap").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        ids.retain(|id, _| admits_import(&reg, &spec, id));
+        out.push((reg.reg_id.clone(), body));
     }
     Ok(out)
 }
@@ -2597,7 +3198,7 @@ async fn narrow_map_ids(
     };
     let listed: Vec<String> = map.keys().cloned().collect();
     let mut kept = std::collections::HashSet::new();
-    if reg.query_op().is_some() {
+    if reg.query_op(false).is_some() {
         for ids in listed.chunks(CHUNK) {
             let mut query = vec![
                 ("id".to_owned(), ids.join(",")),
@@ -2606,7 +3207,7 @@ async fn narrow_map_ids(
             if let Some(t) = type_param {
                 query.push(("type".to_owned(), t.clone()));
             }
-            let (status, found, _) = forward(
+            let ((status, found, _), actx) = forward_in(
                 st,
                 reqwest::Method::GET,
                 format!("{}/ngsi-ld/v1/entities", reg.endpoint),
@@ -2626,7 +3227,7 @@ async fn narrow_map_ids(
                     continue;
                 };
                 if ids.iter().any(|i| i == id)
-                    && import_entity(e, reg, ctx)
+                    && import_entity(e, reg, actx.as_deref().unwrap_or(ctx))
                         .is_some_and(|doc| antares_ql::eval::eval_q(q, &doc, ctx, &|_| None))
                 {
                     kept.insert(id.to_owned());
@@ -2661,9 +3262,11 @@ pub async fn fed_query_temporal(
         .into_iter()
         .filter(|reg| reg.supports("queryTemporal"))
         .collect();
+    let budget = &FedBudget::new(st.max_answer_bytes);
     let fetched = fan_out(regs, move |reg| async move {
         let mut query = temporal_window(params);
-        for k in ["type", "id", "idPattern"] {
+        query.extend(forward_types(&reg, ctx, params).map(|t| ("type".into(), t)));
+        for k in ["id", "idPattern"] {
             if let Some(v) = params.get(k) {
                 query.push((k.into(), v.clone()));
             }
@@ -2672,7 +3275,8 @@ pub async fn fed_query_temporal(
         // filters are stripped from the forward and applied on the
         // aggregate; a registered jsonldContext cannot recompact q/scopeQ
         // terms, so push-down is skipped there too.
-        if !split_entities(params) && !has_reg_context(&reg) {
+        let push_filters = !split_entities(params) && !has_reg_context(&reg);
+        if push_filters {
             for k in [
                 "q",
                 "georel",
@@ -2691,7 +3295,8 @@ pub async fn fed_query_temporal(
         } else if let Some(a) = params.get("attrs") {
             query.push(("attrs".into(), a.clone()));
         }
-        let (status, body, peer_warns) = forward(
+        let read = fed_read_bounds(st, params, push_filters, false, budget);
+        let ((status, body, peer_warns), actx, pages) = forward_pages(
             st,
             reqwest::Method::GET,
             format!("{}/ngsi-ld/v1/temporal/entities", reg.endpoint),
@@ -2701,27 +3306,27 @@ pub async fn fed_query_temporal(
             &reg,
             ctx_url,
             None,
+            read,
         )
         .await;
-        (reg, status, body, peer_warns)
+        (reg, status, body, peer_warns, actx, pages)
     })
     .await;
     let mut out = Vec::new();
-    for (reg, status, body, peer_warns) in fetched {
+    for (reg, status, body, peer_warns, actx, pages) in fetched {
         if !usable_payload(st, tenant, status, &body, peer_warns, warnings) {
             continue;
         }
+        if pages.cut {
+            warnings.push(cut_warning(st, tenant));
+        }
         if let Value::Array(a) = &body {
             // Same scope gate as the non-temporal query fan-out.
-            for c in a.iter().filter(|c| {
-                // 4.3.6.1: a type outside the registration's EntityInfo is
-                // not this source's data, whatever the client asked for
-                c.as_object().is_some_and(|o| reg.covers_types(o, ctx))
-                    && c.get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|i| admits_import(&reg, &spec, i))
-            }) {
-                match import_temporal(c, &reg, ctx) {
+            for c in a
+                .iter()
+                .filter(|c| in_scope(&reg, &spec, actx.as_deref().unwrap_or(ctx), c))
+            {
+                match import_temporal(c, &reg, actx.as_deref().unwrap_or(ctx)) {
                     Some(doc) => out.push((reg.mode == "auxiliary", doc)),
                     None => warnings.push(warning(
                         111,
@@ -2771,6 +3376,22 @@ pub fn merge_candidates(local: Vec<Value>, fed: Vec<(bool, Value)>) -> Vec<Value
 
 // ---------- distributed writes ----------
 
+/// The `@context` member of an ld+json body: on the object, or on every
+/// object of a batch array (each entry carries its own, 6.3.5).
+fn set_body_context(body: &mut Value, ctx: &Value) {
+    match body {
+        Value::Object(o) => {
+            o.insert("@context".into(), ctx.clone());
+        }
+        Value::Array(items) => {
+            for o in items.iter_mut().filter_map(Value::as_object_mut) {
+                o.insert("@context".into(), ctx.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Outcome of one part of a distributed write.
 #[derive(Clone, Debug, Default)]
 pub struct Part {
@@ -2787,6 +3408,11 @@ pub struct Part {
     /// An exclusive registration refused the operation ([`conflict_part`]): a 409 Conflict, not
     /// AlreadyExists.
     pub conflict: bool,
+    /// The error type of a local part that failed with an error of its own
+    /// ([`Part::local_error`]).
+    pub kind: Option<&'static str>,
+    /// The Entities a part of a set operation (Purge) speaks for.
+    pub entities: Vec<String>,
 }
 
 /// 5.2.18 UpdateResult a source answered for a forwarded attribute write.
@@ -2803,6 +3429,15 @@ impl Part {
         Part {
             status,
             detail: detail.into(),
+            ..Part::default()
+        }
+    }
+    /// A local part that failed with `e`: its own status, type and detail.
+    pub fn local_error(e: &NgsiError) -> Self {
+        Part {
+            status: e.status(),
+            detail: e.to_string(),
+            kind: Some(e.kind()),
             ..Part::default()
         }
     }
@@ -2833,6 +3468,9 @@ impl Part {
     /// an unsupported-operation part is the Conflict error type; an
     /// entity-exists part stays AlreadyExists.
     fn problem(&self, status: u16) -> (&'static str, &'static str) {
+        if let (Some(kind), true) = (self.kind, status == self.status) {
+            return (kind, kind);
+        }
         match status {
             409 if self.conflict => ("Conflict", "Conflict"),
             409 => ("AlreadyExists", "Conflict"),
@@ -2877,7 +3515,7 @@ fn problem_response(p: &Part, tenant: &TenantId, name_registration: bool) -> Res
 }
 
 /// Combine local + forwarded parts of a write on Entity `id` (`None` for a
-/// set operation such as Purge) (6.3.17/6.4.3.1): all-success ⇒ `ok`, single failing part ⇒ its own
+/// set operation such as Purge, whose parts name their own) (6.3.17/6.4.3.1): all-success ⇒ `ok`, single failing part ⇒ its own
 /// error, mixed ⇒ 207 Multi-Status with a BatchOperationResult.
 pub fn combine(
     profile: crate::Profile,
@@ -2912,7 +3550,16 @@ pub fn combine(
     let errors: Vec<Value> = parts
         .iter()
         .filter(|p| !p.ok())
-        .map(|p| {
+        .flat_map(|p| {
+            // one element per Entity the part failed for
+            let ids: Vec<Option<&str>> = match (id, p.entities.as_slice()) {
+                (None, []) => vec![None],
+                (None, many) => many.iter().map(|e| Some(e.as_str())).collect(),
+                (one, _) => vec![one],
+            };
+            ids.into_iter().map(move |id| (p, id))
+        })
+        .map(|(p, id)| {
             let (etype, title) = p.problem(p.status);
             let mut e = json!({
                 "error": {
@@ -2933,10 +3580,19 @@ pub fn combine(
             e
         })
         .collect();
-    let success: Vec<&str> = id
-        .filter(|_| parts.iter().any(Part::ok))
-        .into_iter()
+    let failed: std::collections::BTreeSet<&str> = parts
+        .iter()
+        .filter(|p| !p.ok())
+        .flat_map(|p| p.entities.iter().map(String::as_str))
         .collect();
+    let mut success: Vec<&str> = parts
+        .iter()
+        .filter(|p| p.ok())
+        .flat_map(|p| id.into_iter().chain(p.entities.iter().map(String::as_str)))
+        .filter(|e| !failed.contains(e))
+        .collect();
+    success.sort_unstable();
+    success.dedup();
     let body = json!({"success": success, "errors": errors});
     let mut resp = (
         StatusCode::MULTI_STATUS,
@@ -3151,7 +3807,7 @@ pub async fn forward_part(
         registration: Some(reg.reg_id.clone()),
         proxy: reg.is_proxy(),
         update: (status == 207).then(|| remote_update(&answer)).flatten(),
-        conflict: false,
+        ..Part::default()
     }
 }
 
@@ -3272,8 +3928,8 @@ pub fn conflict_part(op: &str, reg: &FedReg) -> Part {
         detail: format!("exclusive registration does not accept {op}"),
         registration: Some(reg.reg_id.clone()),
         proxy: true,
-        update: None,
         conflict: true,
+        ..Part::default()
     }
 }
 
@@ -3285,10 +3941,8 @@ pub fn strip_covered_expanded(fragment: &Value, regs: &[FedReg]) -> Value {
         let covered: Vec<String> = o
             .keys()
             .filter(|k| {
-                !matches!(
-                    k.as_str(),
-                    "id" | "type" | "scope" | "createdAt" | "modifiedAt"
-                ) && regs.iter().any(|r| r.is_proxy() && r.covers_attr(k))
+                // the Entity's own members are no Attribute a source covers
+                !antares_model::is_meta(k) && regs.iter().any(|r| r.is_proxy() && r.covers_attr(k))
             })
             .cloned()
             .collect();
@@ -3355,6 +4009,85 @@ pub fn strip_proxied(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The whole fan-out has one deadline: a source still unanswered when it
+    /// passes is reported as a timed-out forward (504, warning 199 for its
+    /// caller), and the answered ones keep their results and order.
+    #[tokio::test]
+    async fn a_source_past_the_fan_out_deadline_is_a_timeout() {
+        let reg = |id: &str| fed_reg_of(id, &json!({"endpoint": "http://peer:9090"}));
+        let regs = vec![reg("urn:x:fast"), reg("urn:x:slow"), reg("urn:x:fast2")];
+        let started = std::time::Instant::now();
+        let out: Vec<(FedReg, u16, Value)> = fan_out_within(regs, 200, |r| async move {
+            if r.reg_id == "urn:x:slow" {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            (r, 200, json!({}))
+        })
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let got: Vec<(&str, u16)> = out
+            .iter()
+            .map(|(r, s, _)| (r.reg_id.as_str(), *s))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("urn:x:fast", 200),
+                ("urn:x:slow", 504),
+                ("urn:x:fast2", 200)
+            ]
+        );
+    }
+
+    /// An unscoped proxy covers every Attribute, never the Entity's own
+    /// members: a local fragment keeps its expiresAt and deletedAt.
+    #[test]
+    fn a_covered_fragment_keeps_the_entity_members() {
+        let proxy = FedReg {
+            mode: "exclusive".into(),
+            ent_unrestricted: true,
+            ..fed_reg_of(
+                "urn:ngsi-ld:ContextSourceRegistration:p",
+                &json!({"endpoint": "http://peer:9090", "mode": "exclusive"}),
+            )
+        };
+        let fragment = json!({"id": "urn:x:1", "type": ["T"],
+            "expiresAt": "2999-01-01T00:00:00Z",
+            "https://example.org/speed": [{"type": "Property", "value": 1}]});
+        let kept = strip_covered_expanded(&fragment, &[proxy]);
+        assert_eq!(kept["expiresAt"], json!("2999-01-01T00:00:00Z"), "{kept}");
+        assert!(kept.get("https://example.org/speed").is_none(), "{kept}");
+    }
+
+    /// Table 5.2.34-1: timeout and cooldown are Numbers; a fractional one
+    /// is honoured (rounded up to whole milliseconds), not dropped.
+    #[test]
+    fn a_fractional_management_number_is_honoured() {
+        let reg = json!({"id": "urn:ngsi-ld:ContextSourceRegistration:m",
+            "endpoint": "http://peer:9090",
+            "management": {"timeout": 2500.5, "cooldown": 1000}});
+        let r = fed_reg_of("urn:ngsi-ld:ContextSourceRegistration:m", &reg);
+        assert_eq!((r.timeout_ms, r.cooldown_ms), (Some(2501), Some(1000)));
+    }
+
+    /// 6.3.5: a Link carries one @context, so an array of several URLs
+    /// travels whole (in the body), never as its first URL alone.
+    #[test]
+    fn multi_url_context_is_not_truncated() {
+        let src = json!([
+            "https://a.example/one.jsonld",
+            "https://b.example/two.jsonld"
+        ]);
+        let url = ctx_link_url(&HeaderMap::new(), &src);
+        assert!(url.contains("two.jsonld"), "second @context dropped: {url}");
+        assert!(url.starts_with('['), "not carried inline: {url}");
+        let one = json!(["https://a.example/one.jsonld"]);
+        assert_eq!(
+            ctx_link_url(&HeaderMap::new(), &one),
+            "https://a.example/one.jsonld"
+        );
+    }
 
     fn hdrs(via: Option<&str>) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -3977,11 +4710,13 @@ mod tests {
     fn query_op_requires_query_support() {
         let reg =
             |ops: &[&str]| fed_reg_of("urn:r", &json!({"endpoint": "http://x", "operations": ops}));
-        assert_eq!(reg(&["retrieveEntity"]).query_op(), None);
-        assert_eq!(reg(&["queryEntity"]).query_op(), Some("queryEntity"));
-        assert_eq!(reg(&["queryBatch"]).query_op(), Some("queryBatch"));
-        assert_eq!(reg(&["federationOps"]).query_op(), Some("queryEntity"));
-        assert_eq!(reg(&["retrieveOps"]).query_op(), Some("queryEntity"));
+        assert_eq!(reg(&["retrieveEntity"]).query_op(false), None);
+        assert_eq!(reg(&["queryEntity"]).query_op(false), Some("queryEntity"));
+        assert_eq!(reg(&["queryBatch"]).query_op(false), Some("queryBatch"));
+        assert_eq!(reg(&["federationOps"]).query_op(false), Some("queryEntity"));
+        assert_eq!(reg(&["retrieveOps"]).query_op(false), Some("queryEntity"));
+        assert_eq!(reg(&["federationOps"]).query_op(true), Some("queryBatch"));
+        assert_eq!(reg(&["retrieveOps"]).query_op(true), Some("queryEntity"));
     }
 
     async fn seed_reg(

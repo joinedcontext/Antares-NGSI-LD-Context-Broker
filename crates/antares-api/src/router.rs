@@ -35,9 +35,7 @@ pub fn api_routes() -> Vec<(&'static str, MethodRouter<AppState>)> {
             "/entities",
             post(entities::create_entity)
                 .get(entities::query_entities)
-                .delete(entities::purge_entities)
-                .patch(missing_entity_id)
-                .put(missing_entity_id),
+                .delete(entities::purge_entities),
         ),
         (
             "/entities/{id}",
@@ -305,8 +303,8 @@ pub(super) fn routes(state: AppState) -> Router {
         // Preference-Applied (+203 when altered) on every API response.
         // OPTIONS (2.0 #59 pre-adoption): axum's MethodRouter already
         // computes the exact per-route Allow set for its 405s — the layer
-        // turns an OPTIONS 405 into 204 + that same Allow. HEAD (#58) needs
-        // nothing: axum's get() serves HEAD natively.
+        // turns an OPTIONS 405 into 204 + that same Allow. axum's get()
+        // serves HEAD; `head_204` gives its success the bodiless status.
         .nest(
             API_ROOT,
             api.layer(axum::middleware::from_fn(conformance::prefer_version_layer))
@@ -356,6 +354,7 @@ pub(super) fn routes(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(
                     *bounds::MAX_BODY_BYTES,
                 ))
+                .layer(axum::middleware::from_fn(head_204))
                 // 6.3.14, last so it sees every exit: outside the snapshot
                 // layer, which rewrites the request header to the snapshot's
                 // internal tenant, and outside the bounds wall, whose bare
@@ -603,6 +602,26 @@ pub(super) async fn unrecognised_method_501(
     next.run(req).await
 }
 
+/// TS 104 176 clause 5: a HEAD functions as the GET but omits the body, and its
+/// 200 is 204 No Content. RFC 9110 8.6 forbids Content-Length on a 204.
+pub(super) async fn head_204(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_head = req.method() == axum::http::Method::HEAD;
+    let mut resp = next.run(req).await;
+    if is_head && resp.status() == StatusCode::OK {
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        // of unknown length, or axum writes `Content-Length: 0` above
+        *resp.body_mut() = axum::body::Body::from_stream(futures_util::stream::empty::<
+            Result<axum::body::Bytes, std::convert::Infallible>,
+        >());
+        resp.headers_mut()
+            .remove(axum::http::header::CONTENT_LENGTH);
+    }
+    resp
+}
+
 /// 2.0 #59 pre-adoption: OPTIONS → 204 No Content + the Allow set the
 /// method router computed. Non-OPTIONS traffic passes through untouched.
 pub(super) async fn options_204(
@@ -622,24 +641,29 @@ pub(super) async fn options_204(
     resp
 }
 
-/// PATCH/PUT on the entities collection: the entity id is missing — 400.
-pub(super) async fn missing_entity_id(headers: HeaderMap) -> Response {
-    let tenant = tenant_from(&headers).unwrap_or_default();
-    let mut resp = ApiError::from(NgsiError::BadRequestData(
-        "entity id is required in the request path".into(),
-    ))
-    .into_response();
-    echo_tenant(&tenant, &mut resp);
-    resp
-}
-
 pub(super) async fn not_found(headers: HeaderMap, uri: axum::http::Uri) -> Response {
     let path = uri.path().to_owned();
     let tenant = tenant_from(&headers).unwrap_or_default();
-    // A path with an empty segment (…/attrs//{x}) names a resource whose
-    // methods don't apply — 405 per the suite (016_02_04/06).
+    // 11.2.5.4: an Attribute name "not present" is BadRequestData, the same
+    // as an invalid one (ETSI 016_02_06)
+    if path.starts_with(API_ROOT) && path.contains("/attrs//") {
+        let mut resp = ApiError::from(NgsiError::BadRequestData(
+            "the Attribute name is missing from the request path".into(),
+        ))
+        .into_response();
+        echo_tenant(&tenant, &mut resp);
+        return resp;
+    }
+    // Any other path with an empty segment names a resource whose methods
+    // don't apply: 405. RFC 9110
+    // 15.5.6 makes Allow mandatory on a 405; an empty one says the resource
+    // allows no method.
     if path.starts_with(API_ROOT) && path.contains("//") {
-        let mut resp = axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+        let mut resp = (
+            axum::http::StatusCode::METHOD_NOT_ALLOWED,
+            [(axum::http::header::ALLOW, "")],
+        )
+            .into_response();
         echo_tenant(&tenant, &mut resp);
         return resp;
     }

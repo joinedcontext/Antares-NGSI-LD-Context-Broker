@@ -72,18 +72,24 @@ progress). A memory-store broker answers:
     "deliveryLaneBytes": 134217728,
     "deliveryWidth": 64,
     "deliveryWidthPerTenant": 8,
+    "fedRequestDeadlineMs": 24000,
     "maxAnswerBytes": 67108864,
     "maxBatchItems": 1000,
     "maxBodyBytes": 4194304,
     "maxContextFetches": 32,
+    "maxEntityMapsPerTenant": 512,
     "maxFedFanout": 8,
     "maxFedInflight": 256,
     "maxFedResponseBytes": 16777216,
     "maxFoldDocs": 100000,
     "maxGeoVertices": 1024,
+    "maxHeldBuckets": 10000,
+    "maxImplicitContexts": 1000,
     "maxInProcessCallDepth": 8,
     "maxJoinLevel": 10,
+    "maxJoinLookups": 1000,
     "maxJsonDepth": 64,
+    "maxKnownTenants": 10000,
     "maxLimit": 1000,
     "maxPeerWarnings": 8,
     "maxQLinkLookups": 512,
@@ -91,11 +97,15 @@ progress). A memory-store broker answers:
     "maxRegexCache": 1024,
     "maxRegexCacheBytes": 67108864,
     "maxRegexProgramBytes": 262144,
+    "maxSnapshotsPerTenant": 1024,
     "maxTrackedDestinations": 4096,
     "maxUriBytes": 8192,
     "rejectedBodyTooDeep": 0,
     "rejectedBodyTooLarge": 0,
     "rejectedUriTooLong": 0,
+    "retryChains": 256,
+    "retryChainsPerTenant": 32,
+    "splitMerges": 64,
     "temporalDefaultInstances": 100,
     "temporalInstanceLimit": 1000
   },
@@ -117,7 +127,7 @@ progress). A memory-store broker answers:
 | `temporalDrainErrors` | Post-response history writes that failed since start; the client's 2xx stands, the counter and a warning record the loss. |
 | `policy` | The policy engine this binary was started with (`ANTARES_POLICY`, `allow-all` unless a deployment registered another) and the deadline one decision gets (`ANTARES_POLICY_TIMEOUT_MS`). An engine that overruns it is a refusal, not a delay. |
 | `surfaces` | The mounted admin surfaces by name, each with its prefix and route count. |
-| `limits` | The bounds wall: every `max*` cap in force, the page defaults (`defaultLimit`, `temporalDefaultInstances`: what a request naming no `limit` or `lastN` gets) and the `rejected*` counters of requests refused by it, plus the notification-pipeline ceilings (`changeQueue`, `deliveryLane`, `deliveryWidth`, `deliveryWidthPerTenant`, `maxTrackedDestinations`). No request is rejected against those five — they are published because reaching one is what a dropped change or a stalled fan-out looks like from outside. Each subscription is delivered on a lane of its own, `deliveryLane` groups deep: a slow or dead endpoint fills its own lane, which drops for that subscription alone (counted in `antares_notification_lane_dropped_total`, logged with tenant and subscription), and never holds the matching of other subscriptions' changes. |
+| `limits` | The bounds wall: every `max*` cap in force, the page defaults (`defaultLimit`, `temporalDefaultInstances`: what a request naming no `limit` or `lastN` gets) and the `rejected*` counters of requests refused by it, plus the notification-pipeline ceilings (`changeQueue`, `deliveryLane`, `deliveryWidth`, `deliveryWidthPerTenant`, `maxTrackedDestinations`, `retryChains`, `retryChainsPerTenant`, `splitMerges`) and the per-Tenant registries (`maxKnownTenants`, `maxSnapshotsPerTenant`, `maxEntityMapsPerTenant`, `maxImplicitContexts`). No request is rejected against the pipeline ceilings — they are published because reaching one is what a dropped change or a stalled fan-out looks like from outside. Each subscription is delivered on a lane of its own, `deliveryLane` groups deep: a slow or dead endpoint fills its own lane, which drops for that subscription alone (counted in `antares_notification_lane_dropped_total`, logged with tenant and subscription), and never holds the matching of other subscriptions' changes. |
 | `memory` | jemalloc live (`allocatedBytes`) and resident (`residentBytes`) bytes. |
 | `commitQueueDepth`, `commitQueuePeak` | Present only for a store with a single committer to queue behind (`file`, and the browser build over OPFS): writers queued now and at peak. |
 | `bus` | `ANTARES_BUS=nats` only: `{mode, connected, reconnects}`. |
@@ -143,13 +153,15 @@ Prometheus text with the `antares_` prefix:
 | `antares_memory_allocated_bytes`, `antares_memory_resident_bytes` | jemalloc live and resident bytes. |
 | `antares_uptime_seconds` | Seconds since process start. |
 | `antares_draining` | 1 while this instance drains. |
-| `antares_temporal_drain_errors_total` | Failed post-response history writes. |
+| `antares_temporal_drain_errors_total` | Failed post-response history writes, the delete mirrors (an Entity or Attribute deletion recorded into history) included. |
 | `antares_notifications_sent_total`, `antares_notifications_retried_total`, `antares_notifications_failed_total` | Notification deliveries by outcome. |
 | `antares_notification_changes_dropped_total` | Change events the notifier dropped under back-pressure. |
 | `antares_notification_lane_dropped_total` | Entities a subscription's full delivery lane dropped: that subscriber is slower than its changes (the log line names tenant and subscription). |
 | `antares_claim_check_unresolved_total` | Changes too big for the bus whose kept outbox row was already reaped: the before-image is gone and the change notifies nobody. Non-zero means a matcher lagged past the retention window. |
 | `antares_notification_task_panics_total` | Delivery tasks that panicked (a bug, never expected). |
+| `antares_background_panics_total` | Iterations of a background loop that panicked, by `task` (`matcher`, `interval`, `sweep`, `maintenance`): a bug, never expected. The loop goes on with its next iteration; a matcher change whose matching panicked is redelivered. |
 | `antares_change_lag_seconds` | Age of the change a notifier is handling. |
+| `antares_change_final_delivery_total` | `ANTARES_BUS=nats`: change messages handed to the matcher on their last allowed delivery (10); one that then fails is dropped by the server, and the error log line names its subject and stream sequence. Non-zero means changes were redelivered repeatedly. |
 | `antares_policy_failures_total` | Decisions the policy seam had to make itself because the engine did not, by reason (`panic`, `timeout`). Always zero under the built-in `allow-all` engine. |
 | `antares_pg_transaction_begin_seconds` | `postgres`/`timescale`: time to obtain a pooled connection and open a transaction — the pool wait plus one BEGIN round trip. |
 | `antares_pg_pool_timeouts_total` | `postgres`/`timescale`: acquire timeouts, each one a request answered 503 with `Retry-After`. |

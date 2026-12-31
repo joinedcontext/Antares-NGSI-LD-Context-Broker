@@ -29,9 +29,9 @@ pub(super) fn cap_keeps_shown(
 ) -> bool {
     // an `Ago` bound resolved an hour late: the rules resolve theirs after
     // the store answered, by then a little later than now
-    let late = chrono::Utc::now()
-        .checked_add_signed(chrono::Duration::hours(1))
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+    let late = time::OffsetDateTime::now_utc()
+        .checked_add(time::Duration::hours(1))
+        .unwrap_or(antares_model::datetime::MAX);
     rules.is_none_or(|r| {
         !replays_state(Some(r))
             && r.rules.iter().all(|rule| {
@@ -70,9 +70,9 @@ pub(super) fn page_attrs(
 ) -> Option<Option<Vec<String>>> {
     let first = rules.rules.first()?;
     let start = range_start(tq);
-    let late = chrono::Utc::now()
-        .checked_add_signed(chrono::Duration::hours(1))
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+    let late = time::OffsetDateTime::now_utc()
+        .checked_add(time::Duration::hours(1))
+        .unwrap_or(antares_model::datetime::MAX);
     let windows_hold = first.temporal.is_empty()
         || (tq.is_none_or(|t| t.timeproperty == "observedAt")
             && start.is_some_and(|s| {
@@ -117,8 +117,13 @@ pub(super) fn page_attrs(
 /// The instant a window read oldest first starts at: `timeAt` of `after`
 /// and `between`; `before` and no window start at the beginning of time.
 pub(super) fn range_start(tq: Option<&TemporalQ>) -> Option<&str> {
-    tq.filter(|t| matches!(t.timerel.as_str(), "after" | "between"))
-        .map(|t| t.time_at.as_str())
+    tq.filter(|t| {
+        matches!(
+            t.timerel,
+            crate::temporalq::Timerel::After | crate::temporalq::Timerel::Between
+        )
+    })
+    .map(|t| t.time_at.as_str())
 }
 
 /// 5.7.4.4 S2/S3: the values filter and the geoquery are judged on the
@@ -159,7 +164,7 @@ pub(crate) fn rules_per_instance(doc: &Value, rules: &crate::policy::Filter) -> 
         .collect();
     // an unconditioned rule over every Attribute keeps every instance
     let every = typed.iter().any(|r| !per_instance(r) && r.every_attribute);
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let Some(obj) = doc.as_object() else {
         return Some(doc.clone());
     };
@@ -349,14 +354,14 @@ pub(super) fn scope_window_retain(
         .map(|(s, e)| (dt_key(&s), e.as_deref().map(dt_key)))
         .collect();
     let (wstart, wend) = match tq {
-        Some(t) => match t.timerel.as_str() {
-            "before" => (None, Some(dt_key(&t.time_at))),
-            "after" => (Some(dt_key(&t.time_at)), None),
-            "between" => (
+        Some(t) => match t.timerel {
+            crate::temporalq::Timerel::Before => (None, Some(dt_key(&t.time_at))),
+            crate::temporalq::Timerel::After => (Some(dt_key(&t.time_at)), None),
+            crate::temporalq::Timerel::Between => (
                 Some(dt_key(&t.time_at)),
                 t.end_time_at.as_deref().map(dt_key),
             ),
-            _ => (None, None),
+            crate::temporalq::Timerel::Any => (None, None),
         },
         None => (None, None),
     };

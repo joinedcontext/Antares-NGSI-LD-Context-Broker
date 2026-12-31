@@ -44,24 +44,44 @@ pub(crate) fn test_core() -> std::sync::Arc<antares_jsonld::Context> {
     std::sync::Arc::clone(&CORE)
 }
 
+/// Entity Type Selection Language (4.17) as OR-of-AND groups of expanded
+/// type IRIs: `,`/`|` separate alternatives, `(a;b)` is AND within one. The
+/// one reading of the selection, for the store push-down and the in-memory
+/// match alike ([`check_type_selection`] validates the grammar).
+pub fn type_selection_groups(sel: &str, ctx: &antares_jsonld::Context) -> Vec<Vec<String>> {
+    sel.split([',', '|'])
+        .map(|alt| {
+            alt.trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .split(';')
+                .map(|t| ctx.expand_key(t.trim()))
+                .collect()
+        })
+        .collect()
+}
+
 /// Entity Type Selection Language (4.17) match against expanded type IRIs:
 /// `,`/`|` = OR of alternatives, `(a;b)` = AND within one alternative.
 pub fn type_selection_matches(sel: &str, types: &[&str], ctx: &antares_jsonld::Context) -> bool {
-    sel.split([',', '|']).any(|alt| {
-        alt.trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .split(';')
-            .all(|t| types.contains(&ctx.expand_key(t.trim()).as_str()))
-    })
+    type_selection_groups(sel, ctx)
+        .iter()
+        .any(|group| group.iter().all(|t| types.contains(&t.as_str())))
 }
 
 /// The 4.17 grammar of a type selection: `EntityTypes = OrEntityType
 /// *(orOp OrEntityType)`, `OrEntityType = "(" EntityType *(";" EntityType)
-/// ")" / EntityType`, an EntityType never empty.
+/// ")" / EntityType`, an EntityType never empty. One pair of parentheses
+/// around a whole disjunction, `(A|B)`, is read as grouping: the production
+/// has no such form, the ETSI suite's 046_16 subscribes with it.
 pub fn check_type_selection(sel: &str) -> Result<(), NgsiError> {
     let bad = || NgsiError::BadRequestData(format!("type {sel:?} violates the 4.17 grammar"));
-    for alt in sel.split([',', '|']).map(str::trim) {
+    let grouped = sel
+        .trim()
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .filter(|list| list.contains([',', '|']) && !list.contains(['(', ')']));
+    for alt in grouped.unwrap_or(sel).split([',', '|']).map(str::trim) {
         let inner = match alt.strip_prefix('(') {
             Some(rest) => rest.strip_suffix(')').ok_or_else(bad)?,
             None if alt.contains(';') => return Err(bad()),
@@ -144,6 +164,21 @@ pub struct QPath {
     /// The optional trailing `[…]`: a compound-value member path, or a
     /// language filter (`[en]`, `[*]`).
     pub bracket: Option<Vec<String>>,
+    /// What the bracket may address, narrowed by `jsonKeys` and
+    /// `langProperties` ([`eval::apply_value_lists`]).
+    pub bracket_reads: BracketReads,
+}
+
+/// What the trailing `[…]` of a path may address in the Attribute it ends on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub enum BracketReads {
+    /// Whatever the Attribute holds: a language or a compound-value member.
+    #[default]
+    Any,
+    /// Not a JsonProperty: `jsonKeys` was given and does not name it.
+    NotJson,
+    /// `langProperties` names it: a language tag and nothing else.
+    Language,
 }
 
 /// One `attr{…}` linked-entity hop with its optional EntityType hints.
@@ -162,6 +197,7 @@ impl QPath {
             links: Vec::new(),
             path,
             bracket: None,
+            bracket_reads: BracketReads::Any,
         }
     }
 
@@ -369,7 +405,18 @@ fn parse_capped(input: &str, depth: usize, nodes: usize) -> Result<QNode, NgsiEr
 /// A float parse is much wider: `+5`, `01`, `.5`, `5.`, `NaN` and `inf` all
 /// come back as numbers from it and none of them is a Number here, so each
 /// would compare against a number where the term named text.
-fn is_json_number(s: &str) -> bool {
+/// Does `s` open with a URI scheme and its colon (RFC 3986 3.1: `ALPHA
+/// *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`)? A dateTime opens with a digit.
+fn starts_with_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    let mut c = scheme.chars();
+    c.next().is_some_and(|f| f.is_ascii_alphabetic())
+        && c.all(|ch| ch.is_ascii_alphanumeric() || "+-.".contains(ch))
+}
+
+pub(crate) fn is_json_number(s: &str) -> bool {
     let s = s.strip_prefix('-').unwrap_or(s);
     let digits = |t: &str| t.bytes().take_while(u8::is_ascii_digit).count();
     let int = digits(s);
@@ -548,6 +595,7 @@ impl<'a> Parser<'a> {
             links,
             path,
             bracket,
+            bracket_reads: BracketReads::Any,
         })
     }
 
@@ -705,22 +753,37 @@ impl<'a> Parser<'a> {
             .find(|c: char| ";|(),".contains(c))
             .unwrap_or(self.rest.len());
         // the Range separator is looked for in this token only: across the
-        // whole rest, every term rescanned the terms after it
+        // whole rest, every term rescanned the terms after it. A RegExp has
+        // no Range form, and `..` is pattern text there (`n~=a..z`).
+        // 4.9 Range endpoints are ComparableValues (a Number, a quotedStr,
+        // a 4.6.3 date, time or dateTime), and a URI is none of them: a token
+        // that opens with an RFC 3986 3.1 scheme (`http:`, `urn:`) is one
+        // value, its `..` path segment (`http://a/b/../c`) included.
         let end = self
             .rest
             .get(..stop)
+            .filter(|token| !starts_with_scheme(token.trim_start()))
             .and_then(|token| token.find(".."))
+            .filter(|_| !regexp)
             .unwrap_or(stop);
         let (raw, rest) = self.rest.split_at(end);
         let raw = raw.trim();
         // The unquoted alternatives are `dateTime`/`date`/`time` (4.6.3), a
         // Number and a `URI` (RFC 3986). None of them admits a `\"`, so one
-        // here is an unterminated `quotedStr`, not a value.
-        if !regexp && raw.contains('"') {
+        // here is an unterminated `quotedStr`, not a value. An unquoted
+        // `RegExp` is refused one too: the term is rendered back with its
+        // pattern between quotes (render.rs), where a `\"` in the pattern
+        // ends it, so the rendered query (a policy narrowing, a forward)
+        // no longer parsed.
+        if raw.contains('"') {
             return Err(bad(raw, "unquoted value must not contain a quote (4.9)"));
         }
         self.rest = rest;
         match raw {
+            // 4.9 `patternOp RegExp`: the operand is pattern text whatever
+            // it looks like — `code~=123` is the regex 123, not the Number
+            // (which no regex is compiled from), `f~=true` no boolean
+            _ if regexp && !raw.is_empty() => Ok(QValue::Str(raw.to_owned())),
             "true" => Ok(QValue::Bool(true)),
             "false" => Ok(QValue::Bool(false)),
             // RFC 8259 section 6 lets a receiver limit the range: a Number
@@ -774,6 +837,20 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pattern operand holding a quote cannot be spelled back as a Query
+    /// Term (render.rs writes it between quotes, where the quote ends it), so
+    /// the unquoted form refuses one as the quoted form does: what parses
+    /// renders to a query that parses to it again.
+    #[test]
+    fn an_unquoted_pattern_with_a_quote_is_refused() {
+        for q in [r#"code~=a"b"#, r#"code!~=a"b"#, r#"code~=a""#] {
+            assert!(parse_q(q).is_err(), "{q}");
+        }
+        let node = parse_q(r#"code~=a\\.b"#).expect("pattern");
+        assert_eq!(parse_q(&node.to_string()).expect("round-trip"), node);
+        assert_eq!(parse_narrowed_q(&node.to_string()).expect("narrowed"), node);
+    }
 
     /// an unquoted value that starts with an operator's character is
     /// a typo of the operator, refused rather than compared as text.
@@ -1072,6 +1149,27 @@ mod tests {
         assert!(parse_q("a==1..\"x\"").is_err(), "mixed-type endpoints");
     }
 
+    /// A URI is no ComparableValue (4.9): its `..` path segment is part of
+    /// the one value, not a Range between two halves of it.
+    #[test]
+    fn unquoted_uri_with_dot_segments_is_one_value() {
+        for uri in ["http://a/b/../c", "urn:ngsi-ld:T:a..b"] {
+            let n = parse_q(&format!("ref=={uri}")).expect("parse");
+            assert!(
+                matches!(n, QNode::Cmp { value: QValue::Str(ref s), .. } if s == uri),
+                "{n:?}"
+            );
+        }
+        // negative: a dateTime Range still splits
+        assert!(matches!(
+            parse_q("observedAt==2021-01-01T00:00:00Z..2021-02-01T00:00:00Z").expect("parse"),
+            QNode::Cmp {
+                value: QValue::Range(_, _),
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn not_pattern_op() {
         // 4.9 p.85 notPatternOp = !~=
@@ -1083,6 +1181,33 @@ mod tests {
                 op: CmpOp::NotPattern,
                 value: QValue::Str("^Merc".into())
             }
+        );
+    }
+
+    /// 4.9 `patternOp RegExp`: an unquoted operand is the pattern text, not a
+    /// Number, a boolean or a Range — `code~=123` must not become 123.0.
+    #[test]
+    fn an_unquoted_pattern_is_regexp_text() {
+        for (q, want) in [
+            ("code~=123", "123"),
+            ("code~=1.50", "1.50"),
+            ("f~=true", "true"),
+            ("n~=a..z", "a..z"),
+            ("n!~=0..9;m==1", "0..9"),
+        ] {
+            let n = parse_q(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+            let pattern = match &n {
+                QNode::And(items) => items.first(),
+                other => Some(other),
+            };
+            assert!(
+                matches!(pattern, Some(QNode::Cmp { value: QValue::Str(s), .. }) if s == want),
+                "{q}: {n:?}"
+            );
+        }
+        assert!(
+            parse_q("code~=").is_err(),
+            "an empty pattern is still no value"
         );
     }
 
@@ -1327,6 +1452,7 @@ mod complexity_tests {
         assert!(type_selection_matches("Bus|Car", &car_only, &ctx));
         assert!(type_selection_matches("(Car;Bus)", &both, &ctx));
         assert!(!type_selection_matches("(Car;Bus)", &car_only, &ctx));
+        assert!(type_selection_matches("(Bus|Car)", &car_only, &ctx));
         assert!(!type_selection_matches("Bus", &[], &ctx));
     }
 
@@ -1342,11 +1468,13 @@ mod complexity_tests {
             "(Home;Vehicle)|Motorhome",
             "https://e.org/T",
             "(A)",
+            "(A|B)",
         ] {
             assert!(check_type_selection(ok).is_ok(), "{ok}");
         }
         for bad in [
-            "(A;)", "A;", ";A", "()", "A,", ",A", "A;;B", "(A;B", "A)", "((A))", "",
+            "(A;)", "A;", ";A", "()", "A,", ",A", "A;;B", "(A;B", "A)", "((A))", "", "(A|B;C)",
+            "(A|)", "((A|B))",
         ] {
             assert!(check_type_selection(bad).is_err(), "{bad}");
         }

@@ -26,7 +26,9 @@ mod retry;
 mod tests;
 mod throttle;
 
-use crate::mirror::{index_keys, Change, Keys, Mirror, SubMirror, CSUB_SWEEP_BACKSTOP_MS};
+use crate::mirror::{
+    index_keys, Change, Keys, Mirror, SubMirror, VersionedChange, CSUB_SWEEP_BACKSTOP_MS,
+};
 use crate::negotiate::{inject_context, link_header_value};
 use crate::state::{now_iso, AppState};
 use antares_jsonld::Context;
@@ -57,11 +59,16 @@ const DEFAULT_TRIGGERS: &[&str] = &["attributeCreated", "attributeUpdated"];
 /// Depth of the change→matcher queue, the same ring size the local bus uses.
 /// Held with the other published ceilings so `/q/health` reports it.
 use crate::bounds::{CHANGE_QUEUE, DELIVERY_WIDTH};
-// the per-tenant slots of the native delivery pool (`tenant_slots`) and its lanes
+// the per-tenant slots of the native delivery pool (`TENANT_SLOTS`) and its lanes
 #[cfg(not(target_arch = "wasm32"))]
 use crate::bounds::{DELIVERY_LANE, DELIVERY_WIDTH_PER_TENANT};
 static CHANGES_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TASK_PANICS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Entities whose newest change version the matcher keeps (two generations
+/// of this many): a hook overtakes another only among the writes in flight
+/// at once.
+const CHANGE_ORDER_KEYS: usize = 16_384;
+
 /// Hand a batch to the matcher queue: counted as pending on acceptance,
 /// counted as dropped when the queue is full. Not the durable outbox
 /// (`antares_sql::store::pg::outbox::enqueue`), which is a row inside the
@@ -80,6 +87,40 @@ fn queue_for_matching(
     }
 }
 
+/// Hand changes to the matcher in commit order. Two writers of one Entity
+/// may run their hooks in either order on the Postgres arm (S3-18), and a
+/// change committed inside a request reaches this point only when the
+/// request ends, after changes committed later. A change older than one of
+/// the same Entity already taken is dropped here, so no subscriber is handed
+/// the older image last; the gate makes taking and queueing one step, so the
+/// queue holds the changes in the order they were taken.
+fn admit_for_matching(
+    newest: &antares_store::NewestSeen,
+    gate: &std::sync::Mutex<()>,
+    tx: &tokio::sync::mpsc::Sender<(u64, Vec<Change>)>,
+    pending: &std::sync::atomic::AtomicUsize,
+    changes: Vec<VersionedChange>,
+) {
+    let _taking = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept: Vec<Change> = changes
+        .into_iter()
+        .filter(|((tenant, before, after), version)| {
+            after
+                .as_ref()
+                .or(before.as_ref())
+                .and_then(|d| d.get("id"))
+                .and_then(Value::as_str)
+                .is_none_or(|id| newest.admit(tenant, id, version))
+        })
+        .map(|(change, _)| change)
+        .collect();
+    if !kept.is_empty() {
+        queue_for_matching(tx, pending, kept);
+    }
+}
+
 /// Changes dropped because the matcher queue was full, since process start.
 pub(crate) fn changes_dropped() -> u64 {
     CHANGES_DROPPED.load(std::sync::atomic::Ordering::Relaxed)
@@ -90,10 +131,8 @@ pub(crate) fn task_panics() -> u64 {
     TASK_PANICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Entity-level members that are NOT Attributes. Table 5.2.12-1 scopes
-/// watchedAttributes to "Properties or Relationships", so the entity's own
-/// system members (including 4.22 `expiresAt` and `deletedAt`) must never be
-/// diffed as attribute-level changes.
+/// What one change did to one Attribute (5.2.12 attributeCreated,
+/// attributeUpdated, attributeDeleted).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum ChangeClass {
     Created,
@@ -191,9 +230,12 @@ pub(crate) async fn wire_matcher(state: &mut AppState) {
     }
     let m = mirror.clone();
     state.sub_sync = Some(Arc::new(
-        move |tenant: &TenantId, kind: Kind, id: &str, doc: Option<&Value>| match kind {
-            Kind::CSourceSubscription => m.csub_written(),
-            _ => m.apply(tenant.as_str(), id, doc.cloned()),
+        move |tenant: &TenantId, kind: Kind, id: &str, doc: Option<&Value>| {
+            match kind {
+                Kind::CSourceSubscription => m.csub_written(),
+                _ => m.apply(tenant.as_str(), id, doc.cloned()),
+            }
+            None
         },
     ));
 
@@ -208,6 +250,7 @@ pub(crate) async fn wire_matcher(state: &mut AppState) {
             state.reg_mirror = Some(regs.clone());
             state.reg_sync = Some(Arc::new(move |tenant: &TenantId, id: &str, doc| {
                 regs.apply(tenant.as_str(), id, doc.cloned());
+                None
             }));
         }
         Err(e) => tracing::error!(
@@ -221,34 +264,48 @@ pub(crate) async fn wire_matcher(state: &mut AppState) {
     // queue grows until the process dies. Bounded instead: a full queue drops
     // the change and counts it.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Vec<Change>)>(CHANGE_QUEUE);
-    let flush_tx = tx.clone();
+    let newest = Arc::new(antares_store::NewestSeen::new(CHANGE_ORDER_KEYS));
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let (flush_tx, flush_newest, flush_gate) = (tx.clone(), newest.clone(), gate.clone());
     let flush_pending = state.pending_changes.clone();
-    state.change_flush = Some(Arc::new(move |changes: Vec<Change>| {
-        queue_for_matching(&flush_tx, &flush_pending, changes)
+    state.change_flush = Some(Arc::new(move |changes: Vec<VersionedChange>| {
+        admit_for_matching(
+            &flush_newest,
+            &flush_gate,
+            &flush_tx,
+            &flush_pending,
+            changes,
+        )
     }));
     // Temporal auto-recording runs SYNCHRONOUSLY on the hook (read-your-writes:
     // the ETSI suite queries history immediately after a write); the matcher
     // work is handed to the async task below. One choke point for every write.
     let st_rec = state.clone();
     let hook_pending = state.pending_changes.clone();
+    // The matcher takes changes in commit order (`admit_for_matching`).
+    // Recording keeps every change, late or not: each carries the
+    // instances only it wrote, and history is ordered by their instants.
     state.store.set_change_hook(Arc::new(
         move |tenant: &TenantId,
               before: Option<Value>,
-              after: Option<Value>|
+              after: Option<Value>,
+              version: antares_store::ChangeVersion|
               -> antares_store::HookFuture<'_> {
             let st_rec = st_rec.clone();
             let tx = tx.clone();
             let hook_pending = hook_pending.clone();
+            let (newest, gate) = (newest.clone(), gate.clone());
             Box::pin(async move {
                 record_temporal_change(&st_rec, tenant, before.as_ref(), after.as_ref()).await;
                 // inside a request the change rides the request's buffer and
                 // reaches the matcher with the rest of that request's changes
-                let Some(change) =
-                    crate::history::buffer_change((tenant.as_str().to_owned(), before, after))
-                else {
+                let Some(change) = crate::history::buffer_change((
+                    (tenant.as_str().to_owned(), before, after),
+                    version,
+                )) else {
                     return;
                 };
-                queue_for_matching(&tx, &hook_pending, vec![change]);
+                admit_for_matching(&newest, &gate, &tx, &hook_pending, vec![change]);
             })
         },
     ));

@@ -60,7 +60,7 @@ fn plain() -> Rule {
         attributes: vec!["speed".into()],
         temporal: vec![Window {
             from: Some(TimeBound::At(
-                "2026-01-01T00:00:00Z".parse().expect("instant"),
+                antares_model::datetime::parse("2026-01-01T00:00:00Z").expect("instant"),
             )),
             to: None,
         }],
@@ -117,9 +117,13 @@ impl TemporalDriver for Recording {
             .lock()
             .expect("lock")
             .push((f.range.is_some(), f.last_n.is_some()));
+        // the client's page, not the fold-budget page an unpaged query
+        // still pushes (its limit is the budget and one more)
+        let budget = i64::try_from(*antares_api::bounds::MAX_FOLD_DOCS + 1).unwrap_or(i64::MAX);
         self.paged.lock().expect("lock").push(
             f.page
                 .as_ref()
+                .filter(|p| p.limit != budget)
                 .map(|_| f.page_attrs.map(<[String]>::to_vec)),
         );
         let out = self.inner.query_temporal(t, f).await?;
@@ -325,7 +329,7 @@ async fn a_window_opening_after_the_start_keeps_the_cap_out_of_the_store() {
     let late = Rule {
         temporal: vec![Window {
             from: Some(TimeBound::At(
-                "2026-01-01T00:00:09Z".parse().expect("instant"),
+                antares_model::datetime::parse("2026-01-01T00:00:09Z").expect("instant"),
             )),
             to: None,
         }],
@@ -424,7 +428,7 @@ async fn a_window_closed_before_now_keeps_last_n_out_of_the_store() {
         temporal: vec![Window {
             from: None,
             to: Some(TimeBound::At(
-                "2026-01-01T00:00:09Z".parse().expect("instant"),
+                antares_model::datetime::parse("2026-01-01T00:00:09Z").expect("instant"),
             )),
         }],
         ..plain()
@@ -561,7 +565,7 @@ async fn a_type_only_rule_pages_in_the_store_through_its_attributes() {
     let opens_late = Rule {
         temporal: vec![Window {
             from: Some(TimeBound::At(
-                "2026-01-01T00:00:09Z".parse().expect("instant"),
+                antares_model::datetime::parse("2026-01-01T00:00:09Z").expect("instant"),
             )),
             to: None,
         }],

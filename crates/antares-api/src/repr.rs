@@ -100,19 +100,7 @@ pub fn parse_repr(params: &HashMap<String, String>, ctx: &Context) -> Result<Rep
         _ => {}
     }
     check_projection_exclusive(params)?;
-    if let Some(a) = params.get("attrs") {
-        let mut list = Vec::new();
-        for t in a.split(',') {
-            let t = t.trim();
-            if t.is_empty() || ENTITY_META.contains(&t) {
-                return Err(NgsiError::BadRequestData(format!(
-                    "invalid attribute name {t:?} in attrs"
-                )));
-            }
-            list.push(ctx.expand_key(t));
-        }
-        r.attrs = Some(list);
-    }
+    r.attrs = attrs_list(params, ctx)?;
     if let Some(pck) = params.get("pick") {
         r.pick = Some(parse_projection(pck, ctx)?);
     }
@@ -120,20 +108,51 @@ pub fn parse_repr(params: &HashMap<String, String>, ctx: &Context) -> Result<Rep
         r.omit = Some(parse_projection(o, ctx)?);
     }
     r.lang = params.get("lang").cloned();
-    if let Some(list) = params.get("datasetId") {
-        let mut ids = Vec::new();
-        for d in list.split(',').map(str::trim) {
-            // Table 6.4.3.2-1: "Shall be valid URIs, "@none" for ... the default"
-            if d != "@none" && antares_model::EntityId::new(d).is_err() {
-                return Err(NgsiError::BadRequestData(format!(
-                    "datasetId {d:?} is not a URI"
-                )));
-            }
-            ids.push(d.to_owned());
-        }
-        r.dataset_id = Some(ids);
-    }
+    r.dataset_id = dataset_id_list(params)?;
     Ok(r)
+}
+
+/// The expanded `attrs` list of a request: no empty name and no Entity
+/// member (`id`, `type`, ...) — shared by the entity and temporal readings.
+pub(crate) fn attrs_list(
+    params: &HashMap<String, String>,
+    ctx: &Context,
+) -> Result<Option<Vec<String>>, NgsiError> {
+    let Some(a) = params.get("attrs") else {
+        return Ok(None);
+    };
+    let mut list = Vec::new();
+    for t in a.split(',') {
+        let t = t.trim();
+        if t.is_empty() || ENTITY_META.contains(&t) {
+            return Err(NgsiError::BadRequestData(format!(
+                "invalid attribute name {t:?} in attrs"
+            )));
+        }
+        list.push(ctx.expand_key(t));
+    }
+    Ok(Some(list))
+}
+
+/// The `datasetId` list of a request. Table 6.4.3.2-1: "Shall be valid
+/// URIs, "@none" for ... the default" — shared by the entity and temporal
+/// readings.
+pub(crate) fn dataset_id_list(
+    params: &HashMap<String, String>,
+) -> Result<Option<Vec<String>>, NgsiError> {
+    let Some(list) = params.get("datasetId") else {
+        return Ok(None);
+    };
+    let mut ids = Vec::new();
+    for d in list.split(',').map(str::trim) {
+        if d != "@none" && antares_model::EntityId::new(d).is_err() {
+            return Err(NgsiError::BadRequestData(format!(
+                "datasetId {d:?} is not a URI"
+            )));
+        }
+        ids.push(d.to_owned());
+    }
+    Ok(Some(ids))
 }
 
 /// 4.5.5.1: the datasetId "is of datatype URI, or equal to the JSON-LD
@@ -338,6 +357,24 @@ pub(crate) fn shown<'a>(
     }
 }
 
+/// `q` read with the request's `expandValues` and `jsonKeys` (TS 104 175
+/// 7.2.3.2) and `langProperties`, which the ETSI suite sends (019_26)
+/// though the text does not define it.
+pub(crate) fn value_lists(
+    q: antares_ql::QNode,
+    params: &HashMap<String, String>,
+    ctx: &Context,
+) -> antares_ql::QNode {
+    let list = |k: &str| params.get(k).map(String::as_str);
+    antares_ql::eval::apply_value_lists(
+        q,
+        list("expandValues"),
+        list("jsonKeys"),
+        list("langProperties"),
+        ctx,
+    )
+}
+
 /// The client's own `q` as the query path reads it (4.9 `expandValues`
 /// applied), from the request as sent.
 pub(crate) fn client_q(
@@ -346,17 +383,7 @@ pub(crate) fn client_q(
 ) -> Result<Option<antares_ql::QNode>, NgsiError> {
     params
         .get("q")
-        .map(|q| {
-            Ok(antares_ql::eval::apply_expand_values(
-                antares_ql::parse_q(q)?,
-                antares_ql::eval::expansion_list(
-                    params.get("expandValues").map(String::as_str),
-                    params.get("jsonKeys").map(String::as_str),
-                )
-                .as_deref(),
-                ctx,
-            ))
-        })
+        .map(|q| Ok(value_lists(antares_ql::parse_q(q)?, params, ctx)))
         .transpose()
 }
 
@@ -603,6 +630,29 @@ pub struct ProjNode {
     pub children: Option<Vec<ProjNode>>,
 }
 
+/// 4.21 projection: the terms of `s` split at `,` and `|` outside braces;
+/// None when a `}` closes nothing.
+pub(crate) fn split_top(s: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' => depth = depth.saturating_add(1),
+            '}' => depth = depth.checked_sub(1)?,
+            // 4.21 orOp = | / , — both split at the same depth
+            ',' | '|' if depth == 0 => {
+                out.push(&s[start..i]);
+                // the separator is one byte
+                start = i.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    Some(out)
+}
+
 /// Parse + validate a pick=/omit= value (4.21) into a projection tree.
 pub(crate) fn parse_projection(s: &str, ctx: &Context) -> Result<Vec<ProjNode>, NgsiError> {
     let bad = || NgsiError::BadRequestData(format!("invalid attribute projection {s:?} (4.21)"));
@@ -617,29 +667,9 @@ pub(crate) fn parse_projection(s: &str, ctx: &Context) -> Result<Vec<ProjNode>, 
         || crate::bounds::json_depth(s.as_bytes()) > crate::bounds::MAX_JOIN_LEVEL
         || !s
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_,.:{}#/%-+@|".contains(c))
+            .all(|c| c.is_alphanumeric() || "_,.:{}#/%-+@|".contains(c))
     {
         return Err(bad());
-    }
-    fn split_top(s: &str) -> Option<Vec<&str>> {
-        let mut out = Vec::new();
-        let mut depth = 0usize;
-        let mut start = 0usize;
-        for (i, c) in s.char_indices() {
-            match c {
-                '{' => depth = depth.saturating_add(1),
-                '}' => depth = depth.checked_sub(1)?,
-                // 4.21 orOp = | / , — both split at the same depth
-                ',' | '|' if depth == 0 => {
-                    out.push(&s[start..i]);
-                    // the separator is one byte
-                    start = i.saturating_add(1);
-                }
-                _ => {}
-            }
-        }
-        out.push(&s[start..]);
-        Some(out)
     }
     fn parse_nodes(s: &str, ctx: &Context) -> Result<Vec<ProjNode>, NgsiError> {
         let bad = |m: &str| NgsiError::BadRequestData(format!("invalid attribute projection: {m}"));
@@ -676,7 +706,7 @@ pub(crate) fn parse_projection(s: &str, ctx: &Context) -> Result<Vec<ProjNode>, 
             if !head
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || "_:@#".contains(c))
+                .is_some_and(|c| c.is_alphanumeric() || "_:@#".contains(c))
             {
                 return Err(bad("projection member starts with a special character"));
             }
@@ -872,19 +902,14 @@ fn transform_instance(inst: &Value, r: &Repr) -> Value {
             _ => {}
         }
         // sub-attributes recurse
-        if let Some(arr) = v.as_array().filter(|_| !is_reserved_member(k)) {
+        if let Some(arr) = v
+            .as_array()
+            .filter(|_| !antares_jsonld::RESERVED_MEMBERS.contains(&k.as_str()))
+        {
             let subs: Vec<Value> = arr.iter().map(|i| transform_instance(i, r)).collect();
             out.insert(k.clone(), Value::Array(subs));
         } else {
             out.insert(k.clone(), v.clone());
-        }
-    }
-    if r.concise {
-        // bare-value collapse: a Property with only `value` collapses
-        if out.len() == 1 {
-            if let Some(v) = out.get("value") {
-                return v.clone();
-            }
         }
     }
     Value::Object(out)
@@ -971,34 +996,6 @@ fn select_lang(lm: &Map<String, Value>, lang: &str) -> Option<(String, Value)> {
     lm.iter().next().map(|(k, v)| (k.clone(), v.clone()))
 }
 
-fn is_reserved_member(k: &str) -> bool {
-    matches!(
-        k,
-        "type"
-            | "value"
-            | "object"
-            | "objectType"
-            | "datasetId"
-            | "observedAt"
-            | "unitCode"
-            | "lang"
-            | "languageMap"
-            | "vocab"
-            | "json"
-            | "valueList"
-            | "objectList"
-            | "createdAt"
-            | "modifiedAt"
-            | "deletedAt"
-            | "instanceId"
-            | "previousValue"
-            | "previousObject"
-            | "previousLanguageMap"
-            | "previousJson"
-            | "previousVocab"
-    )
-}
-
 /// 4.5.4: the simplified (keyValues) value of one instance — bare value for
 /// Property/GeoProperty, bare URI(s) for a Relationship, bare ordered arrays
 /// for ListProperty/ListRelationship, but the single-key wrapper objects
@@ -1026,9 +1023,58 @@ pub fn compact_for(
     ctx: &antares_jsonld::Context,
 ) -> Value {
     if repr.key_values {
-        compact_entity_shallow(shaped, ctx)
-    } else {
-        compact_entity(shaped, ctx)
+        return compact_entity_shallow(shaped, ctx);
+    }
+    let mut out = compact_entity(shaped, ctx);
+    if let Some(entity) = out.as_object_mut().filter(|_| repr.concise) {
+        for (_, attr) in entity.iter_mut().filter(|(k, _)| !is_meta(k)) {
+            concise_attr(attr);
+        }
+    }
+    out
+}
+
+/// TS 104 175 5.3.2.3 Normalized-to-Concise Compaction of one compacted
+/// Attribute whose `type` is already gone. Run after compaction: a bare
+/// value is plain JSON, which compaction would read as instances. Each
+/// element of a multi-instance array keeps its object form, since a bare
+/// array element is no Attribute instance.
+fn concise_attr(attr: &mut Value) {
+    if let Value::Array(instances) = attr {
+        instances.iter_mut().for_each(concise_members);
+        return;
+    }
+    concise_members(attr);
+    let lone = attr
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("value"))
+        .filter(|v| match v {
+            Value::Object(_) => antares_jsonld::expand::validate_geojson("value", v).is_ok(),
+            Value::Array(_) => false,
+            _ => true,
+        })
+        .cloned();
+    if let Some(value) = lone {
+        *attr = value;
+    }
+}
+
+fn concise_members(inst: &mut Value) {
+    let Some(obj) = inst.as_object_mut() else {
+        return;
+    };
+    for (k, v) in obj.iter_mut() {
+        if matches!(k.as_str(), "objectList" | "previousObjectList") {
+            // the concise list is one of plain URIs (C.2.2.2)
+            for item in v.as_array_mut().into_iter().flatten() {
+                if let Some(uri) = item.get("object").cloned() {
+                    *item = uri;
+                }
+            }
+        } else if !antares_jsonld::RESERVED_MEMBERS.contains(&k.as_str()) {
+            concise_attr(v);
+        }
     }
 }
 
@@ -1067,16 +1113,12 @@ fn joined_repr(parent: &crate::repr::Repr, key_compact: &str, key_iri: &str) -> 
     r
 }
 
-/// 4.5.23.1: "When retrieving Linked Entities, it is necessary to limit
-/// retrieval to avoid cascades of an excessive length, duplicates or loops."
-/// joinLevel bounds the DEPTH of the walk; this bounds its WIDTH — the total
-/// number of Linked Entity reads a single request may buy, so that a densely
-/// linked graph cannot turn one retrieval into an unbounded store scan.
-pub(crate) const MAX_JOIN_LOOKUPS: usize = 1_000;
+/// The join budget of one request ([`crate::bounds::MAX_JOIN_LOOKUPS`]).
+pub(crate) use crate::bounds::MAX_JOIN_LOOKUPS;
 
 /// State of one Linked Entity Retrieval walk (4.5.23.1): the entity ids
-/// already resolved — a loop or a duplicate is never walked a second time —
-/// and the remaining lookup budget. `complete` goes false as soon as the walk
+/// already resolved (a loop or a duplicate stays a plain reference) and the
+/// remaining lookup budget. `complete` goes false as soon as the walk
 /// left something out, which the caller reports as an NGSILD-Warning.
 struct JoinWalk {
     seen: std::collections::BTreeSet<String>,
@@ -1085,6 +1127,9 @@ struct JoinWalk {
     /// The request's headers when distributed operations are on: a target
     /// held by a registered source is then read through its registration.
     remote: Option<axum::http::HeaderMap>,
+    /// simplified (keyValues): the Linking Entity's Relationships, read off
+    /// the Entity it was rendered from; taken by the walk's first level.
+    root_links: Option<std::collections::BTreeSet<String>>,
 }
 
 impl JoinWalk {
@@ -1104,20 +1149,24 @@ impl JoinWalk {
             budget,
             complete: true,
             remote: None,
+            root_links: None,
         }
     }
 }
 
 /// Linked Entity Retrieval, inline form (4.5.23.2): embed each relationship
 /// target under an "entity" member (normalized) or replace the object URI by
-/// the linked entity representation (simplified). Operates on COMPACTED docs.
-/// Returns false when 4.5.23.1 truncated the walk (loop, duplicate, budget).
+/// the linked entity representation (simplified). Operates on COMPACTED docs;
+/// `stored` is the Entity `compacted` was rendered from, in its internal
+/// form, which still tells a Relationship from a Property holding a URI.
+/// Returns false when the walk left something out (budget, failed lookup).
 pub async fn inline_join(
     st: &AppState,
     tenant: &TenantId,
     ctx: &antares_jsonld::Context,
     repr: &crate::repr::Repr,
     compacted: &mut Value,
+    stored: &Value,
     level: usize,
 ) -> bool {
     inline_join_beyond(
@@ -1126,6 +1175,7 @@ pub async fn inline_join(
         ctx,
         repr,
         compacted,
+        stored,
         level,
         &[],
         &mut { MAX_JOIN_LOOKUPS },
@@ -1145,17 +1195,26 @@ pub async fn inline_join_beyond(
     ctx: &antares_jsonld::Context,
     repr: &crate::repr::Repr,
     compacted: &mut Value,
+    stored: &Value,
     level: usize,
     contained_by: &[String],
     budget: &mut usize,
     remote: Option<&axum::http::HeaderMap>,
 ) -> bool {
     let mut walk = JoinWalk::rooted(
-        compacted.get("id").and_then(Value::as_str),
+        stored
+            .get("id")
+            .or_else(|| compacted.get("id"))
+            .and_then(Value::as_str),
         contained_by,
         *budget,
     );
     walk.remote = remote.cloned();
+    // simplified, the Linking Entity's Relationships are read off the form
+    // it was rendered from: a re-read by the rendered `id` found nothing
+    // when a projection had taken the `id` out (every URI-valued Property
+    // was then joined) or when the Entity came from a Context Source
+    walk.root_links = repr.key_values.then(|| linking_attrs(stored));
     inline_join_walk(st, tenant, ctx, repr, compacted, level, &mut walk).await;
     *budget = walk.budget;
     walk.complete
@@ -1187,23 +1246,31 @@ fn segment(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
-/// The join slots of one compacted document, in document order.
+/// The join slots of one compacted document, in document order. `links`
+/// = the expanded Attributes of the Entity that are Relationships, which a
+/// simplified document can no longer tell from a Property holding a URI
+/// string ([`linking_attrs`]); `None` for a normalized one, whose
+/// instances say it themselves.
 fn slots_of(
     ctx: &antares_jsonld::Context,
     repr: &crate::repr::Repr,
     doc: &Value,
     at: &str,
+    links: Option<&std::collections::BTreeSet<String>>,
 ) -> Vec<Slot> {
     let mut out = Vec::new();
     let Some(obj) = doc.as_object() else {
         return out;
     };
-    let metas = ["id", "type", "scope", "createdAt", "modifiedAt", "@context"];
     for (k, v) in obj {
-        if metas.contains(&k.as_str()) {
+        if k == "@context" || antares_model::is_meta(k) {
             continue;
         }
-        let child = joined_repr(repr, k, &ctx.expand_key(k));
+        let iri = ctx.expand_key(k);
+        if links.is_some_and(|l| !l.contains(&iri)) {
+            continue;
+        }
+        let child = joined_repr(repr, k, &iri);
         slots_in(repr, &child, v, format!("{at}/{}", segment(k)), &mut out);
     }
     out
@@ -1229,7 +1296,20 @@ fn slots_in(
                 slots_in(repr, child, item, format!("{at}/{i}"), out);
             }
         }
-        Value::Object(_) if repr.key_values => {}
+        // 4.5.4 simplified multi-attribute: one value per datasetId
+        Value::Object(o) if repr.key_values => {
+            if let Some(Value::Object(ds)) = o.get("dataset") {
+                for (id, one) in ds {
+                    slots_in(
+                        repr,
+                        child,
+                        one,
+                        format!("{at}/dataset/{}", segment(id)),
+                        out,
+                    );
+                }
+            }
+        }
         Value::Object(inst) => {
             // 4.5.22.2: the compacted objectList carries {"object": URI}
             // entries (or bare URIs).
@@ -1271,10 +1351,10 @@ fn slots_in(
 
 /// TS 104 175 7.7.4 Depth of retrieval: the walk goes breadth-first, one
 /// depth at a time, so the first time an Entity is met is at its shallowest
-/// depth, and that is where its own Linked Entities expand; every later
-/// encounter embeds it without walking it again (4.5.23.1). Depth-first, an
-/// Entity met first deep spent its one expansion there and stayed bare at
-/// depth 1. The lookup budget and the `seen` set are the same ones.
+/// depth, and that is where it is embedded and its own Linked Entities
+/// expand; every later encounter stays a plain reference (10.4.2).
+/// Depth-first, an Entity met first deep spent its one place there and was
+/// missing at depth 1.
 async fn inline_join_walk(
     st: &AppState,
     tenant: &TenantId,
@@ -1284,12 +1364,13 @@ async fn inline_join_walk(
     level: usize,
     walk: &mut JoinWalk,
 ) {
-    let mut frontier = vec![(String::new(), repr.clone(), level)];
+    let links = walk.root_links.take();
+    let mut frontier = vec![(String::new(), repr.clone(), level, links)];
     while !frontier.is_empty() {
         let mut next = Vec::new();
-        for (at, repr, level) in frontier {
+        for (at, repr, level, links) in frontier {
             let slots = match compacted.pointer(&at) {
-                Some(doc) => slots_of(ctx, &repr, doc, &at),
+                Some(doc) => slots_of(ctx, &repr, doc, &at, links.as_ref()),
                 None => continue,
             };
             for slot in slots {
@@ -1308,7 +1389,8 @@ async fn inline_join_walk(
                     continue;
                 };
                 let single = joined.len() == 1;
-                let (docs, expand): (Vec<Value>, Vec<bool>) = joined.into_iter().unzip();
+                let (docs, expand): (Vec<Value>, Vec<(bool, Option<_>)>) =
+                    joined.into_iter().map(|(d, e, l)| (d, (e, l))).unzip();
                 let at = match slot.kind {
                     SlotKind::Replace => {
                         *place = docs.into_iter().next().unwrap_or(Value::Null);
@@ -1342,9 +1424,9 @@ async fn inline_join_walk(
                             .collect()
                     }
                 };
-                for (child_at, expand) in at.into_iter().zip(expand) {
+                for (child_at, (expand, links)) in at.into_iter().zip(expand) {
                     if expand {
-                        next.push((child_at, slot.child.clone(), level.saturating_sub(1)));
+                        next.push((child_at, slot.child.clone(), level.saturating_sub(1), links));
                     }
                 }
             }
@@ -1353,10 +1435,29 @@ async fn inline_join_walk(
     }
 }
 
+/// The expanded Attributes of an Entity (as stored) that are Relationships
+/// or ListRelationships: an instance with an `object` or an `objectList`.
+fn linking_attrs(doc: &Value) -> std::collections::BTreeSet<String> {
+    doc.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| {
+            !is_meta(k)
+                && v.as_array().is_some_and(|insts| {
+                    insts
+                        .iter()
+                        .any(|i| i.get("object").is_some() || i.get("objectList").is_some())
+                })
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 /// One Linked Entity read under the walk's budget and the narrowing: the
-/// compacted target, and whether its own links are expanded (the first time
-/// it is met, while depth remains). A target outside the narrowing reads as
-/// absent, like a dangling link.
+/// compacted target, whether its own links are expanded (the first time
+/// it is met, while depth remains) and, simplified, its Relationships
+/// ([`slots_of`]). A target outside the narrowing reads as absent, like a
+/// dangling link.
 async fn lookup_joined(
     st: &AppState,
     tenant: &TenantId,
@@ -1365,14 +1466,29 @@ async fn lookup_joined(
     id: &str,
     level: usize,
     walk: &mut JoinWalk,
-) -> Option<(Value, bool)> {
+) -> Option<(Value, bool, Option<std::collections::BTreeSet<String>>)> {
+    // TS 104 175 10.4.2: "unless a URI has been previously encountered": the
+    // Linking Entity, a `containedBy` id and an Entity this walk embedded
+    // before stay a plain reference.
+    if walk.seen.contains(id) {
+        return None;
+    }
     if walk.budget == 0 {
         walk.complete = false;
         return None;
     }
     walk.budget = walk.budget.saturating_sub(1);
     let child = &slot.child;
-    let local = st.store.get(tenant, Kind::Entity, id).await.ok().flatten();
+    // a store failure truncates the join (4.5.23 warning), never reads as a
+    // dangling link
+    let local = match st.store.get(tenant, Kind::Entity, id).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!("join lookup of a linked entity failed: {e}");
+            walk.complete = false;
+            return None;
+        }
+    };
     let target = match local {
         Some(t) => t,
         None => remote_target(st, tenant, ctx, slot, id, walk).await?,
@@ -1382,17 +1498,9 @@ async fn lookup_joined(
     }
     let shaped = apply(&target, child);
     let c = compact_for(child, &shaped, ctx);
-    let mut expand = false;
-    if level > 1 {
-        if walk.seen.insert(id.to_owned()) {
-            expand = true;
-        } else {
-            // 4.5.23.1: an already-resolved target is a loop or a duplicate —
-            // it is still embedded, but its own links are not walked again.
-            walk.complete = false;
-        }
-    }
-    Some((c, expand))
+    let links = child.key_values.then(|| linking_attrs(&target));
+    walk.seen.insert(id.to_owned());
+    Some((c, level > 1, links))
 }
 
 /// 4.5.23.1 (TS 104 175 7.7.1): "Only Relationships targeting a locally
@@ -1568,10 +1676,15 @@ async fn collect_flat_walk(
                             return;
                         }
                         walk.budget = walk.budget.saturating_sub(1);
-                        let Some(target) =
-                            st.store.get(tenant, Kind::Entity, id).await.ok().flatten()
-                        else {
-                            continue;
+                        let target = match st.store.get(tenant, Kind::Entity, id).await {
+                            Ok(Some(target)) => target,
+                            Ok(None) => continue,
+                            // a store failure truncates the join (4.5.23)
+                            Err(e) => {
+                                tracing::warn!("join lookup of a linked entity failed: {e}");
+                                walk.complete = false;
+                                continue;
+                            }
                         };
                         if !policy_admits(st, tenant, ctx, child.policy_reach.as_deref(), &target)
                             .await
@@ -1588,6 +1701,21 @@ async fn collect_flat_walk(
             }
         }
         frontier = next;
+    }
+}
+
+/// The member an Attribute of type `ty` holds its value in (5.2.5-5.2.38):
+/// `object` for a Relationship, `languageMap`, `json`, `vocab`,
+/// `valueList`, `objectList` for their types, `value` for every other.
+pub(crate) fn value_member(ty: &str) -> &'static str {
+    match ty {
+        "Relationship" => "object",
+        "LanguageProperty" => "languageMap",
+        "JsonProperty" => "json",
+        "VocabProperty" => "vocab",
+        "ListProperty" => "valueList",
+        "ListRelationship" => "objectList",
+        _ => "value",
     }
 }
 
@@ -1871,6 +1999,20 @@ mod clause_4_21 {
         assert_eq!(kids.len(), 2, "pipe splits inside the braces too");
     }
 
+    /// 4.6.2: a projection member is an Attribute name, so a Unicode
+    /// letter is as valid in pick=/omit= as it is in a body.
+    #[test]
+    fn unicode_letter_names_are_projection_members() {
+        let ctx = Loader::new().core();
+        let p = parse_projection("température,温度{ü}", &ctx).expect("unicode names");
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].raw, "température");
+        assert!(
+            parse_projection("a\u{a0}b", &ctx).is_err(),
+            "no-break space"
+        );
+    }
+
     /// 4.21 grammar: an empty member or unbalanced braces are violations.
     #[test]
     fn grammar_rejections_hold_for_both_spellings() {
@@ -2065,34 +2207,46 @@ mod clause_6_3_7 {
         );
     }
 
-    /// 4.5.4 concise: the type member is dropped and an instance left with a
-    /// lone value collapses to that bare value — sub-attributes included.
+    /// TS 104 175 5.3.2.3: the type member goes, and a lone `value` stands
+    /// for its Attribute when it is a primitive or a GeoJSON object.
     #[test]
-    fn concise_drops_type_and_collapses_bare_values() {
-        let out = apply(
-            &entity(),
-            &Repr {
-                concise: true,
-                ..Repr::default()
-            },
+    fn concise_collapses_primitives_and_geometries_only() {
+        let repr = Repr {
+            concise: true,
+            ..Repr::default()
+        };
+        let ctx = antares_jsonld::core_context();
+        let polygon = json!({"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]});
+        let shaped = apply(
+            &json!({
+                "https://example.org/n": [{"type": "Property", "value": 1}],
+                "https://example.org/unit": [{"type": "Property", "value": 1, "unitCode": "CEL",
+                    "https://example.org/accuracy": [{"type": "Property", "value": 0.5}]}],
+                "https://example.org/obj": [{"type": "Property", "value": {"a": 1}}],
+                "https://example.org/list": [{"type": "Property", "value": [1]}],
+                "https://example.org/geo": [{"type": "GeoProperty", "value": polygon.clone()}],
+                "https://example.org/multi": [
+                    {"type": "Property", "value": 1},
+                    {"type": "Property", "value": 2, "datasetId": "urn:d:1"}],
+                "https://example.org/links": [
+                    {"type": "ListRelationship", "objectList": ["urn:a:1", "urn:a:2"]}],
+            }),
+            &repr,
         );
-        let inst = &out["https://example.org/temperature"][0];
-        assert!(inst.get("type").is_none(), "concise keeps no type member");
         assert_eq!(
-            inst["https://example.org/accuracy"],
-            json!([0.5]),
-            "a value-only sub-attribute collapses to the bare value"
+            compact_for(&repr, &shaped, &ctx),
+            json!({
+                "https://example.org/n": 1,
+                "https://example.org/unit":
+                    {"value": 1, "unitCode": "CEL", "https://example.org/accuracy": 0.5},
+                "https://example.org/obj": {"value": {"a": 1}},
+                "https://example.org/list": {"value": [1]},
+                "https://example.org/geo": polygon,
+                "https://example.org/multi":
+                    [{"value": 1}, {"value": 2, "datasetId": "urn:d:1"}],
+                "https://example.org/links": {"objectList": ["urn:a:1", "urn:a:2"]},
+            })
         );
-        // an instance carrying more than value keeps the object form
-        let d = apply(
-            &json!({"https://example.org/a": [{"type": "Property", "value": 1, "unitCode": "CEL"}]}),
-            &Repr {
-                concise: true,
-                ..Repr::default()
-            },
-        );
-        assert_eq!(d["https://example.org/a"][0]["unitCode"], "CEL");
-        assert_eq!(d["https://example.org/a"][0]["value"], 1);
     }
 
     /// 4.5.4: with several instances the simplified form is a dataset map
@@ -2444,16 +2598,30 @@ mod t3932_projection_edges {
     use antares_jsonld::Loader;
 
     /// the projection parser splits at the brace it found and counts
-    /// depth without overflow; a malformed or multi-byte term is a 400, never
-    /// a panic.
+    /// depth without overflow; a malformed term is a 400, never a panic, and
+    /// a multi-byte one (4.6.2 Unicode letters) splits at its char
+    /// boundaries.
     #[test]
     fn malformed_and_multibyte_projections_are_refused() {
         let ctx = Loader::new().core();
         let deep = parse_projection("a{b{c}}", &ctx).expect("nested");
         assert_eq!(proj_depth(&deep), 2);
         assert_eq!(deep[0].raw, "a");
-        for bad in ["a{b", "a}", "a{}", "{", "}", ",", "a,,b", "é{ü|ö}", "a{é}"] {
+        for bad in ["a{b", "a}", "a{}", "{", "}", ",", "a,,b", "é{}", "a{é,}"] {
             assert!(parse_projection(bad, &ctx).is_err(), "{bad} is refused");
         }
+        let multi = parse_projection("é{ü|ö}", &ctx).expect("multi-byte names");
+        assert_eq!(multi[0].raw, "é");
+        let kids: Vec<&str> = multi[0]
+            .children
+            .iter()
+            .flatten()
+            .map(|n| n.raw.as_str())
+            .collect();
+        assert_eq!(kids, ["ü", "ö"]);
+        assert_eq!(
+            proj_depth(&parse_projection("a{é}", &ctx).expect("nested")),
+            1
+        );
     }
 }

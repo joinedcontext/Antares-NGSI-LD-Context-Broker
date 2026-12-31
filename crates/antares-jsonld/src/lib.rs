@@ -36,13 +36,13 @@ pub use expand::{
     expand_attr_fragment, expand_attr_name, expand_entity, expand_types, expanded_id,
     expanded_object, is_deletion_instance, is_ngsi_null, is_ngsi_null_langmap, is_ngsi_null_list,
     new_entity_id, parse_datetime, reject_first_level_nulls, removes_member, valid_name,
-    valid_scope_value, ExpandOpts, RESERVED_MEMBERS,
+    valid_scope_value, ExpandOpts, RESERVED_MEMBERS, VALUE_MEMBERS,
 };
 #[cfg(feature = "fetch")]
 pub use loader::{
-    allow_private_egress, client_builder, http_interaction, install_crypto_provider, io_deadline,
-    slow_factor, with_timeouts, wrap_client, CtxUsage, EgressPolicy, HttpClient, Loader,
-    INTERNAL_FETCH_HEADER, MAX_REDIRECTS,
+    allow_private_egress, check_extra_ca_file, client_builder, http_interaction,
+    install_crypto_provider, io_deadline, post_client_builder, slow_factor, with_timeouts,
+    wrap_client, CtxUsage, EgressPolicy, HttpClient, Loader, INTERNAL_FETCH_HEADER, MAX_REDIRECTS,
 };
 pub use pinned::{
     core_context, core_context_url, resolve_with, ContextLoader, PinnedOnly, CORE_CONTEXT,

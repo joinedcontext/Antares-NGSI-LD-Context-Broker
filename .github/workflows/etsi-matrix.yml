@@ -9,9 +9,15 @@ name: etsi-matrix
 #           artifact: five dockerized node shims over the redb file store —
 #           the same .wasm a page loads, MQTT structurally excluded there).
 #           Runs twice a week + on v* tags + on manual dispatch (full.yml).
-# Each cell runs ALL 10 suites through the one pipeline, folded into the
+# Each cell runs ALL 11 suites through the one pipeline, folded into the
 # per-cell summary tables + one bundle (quick bundles are named
 # ETSI-quick-results so the Pages fold only ever renders full runs).
+# Beside every cell, etsi-upstream-cell runs the OFFICIAL ETSI suite on the
+# same image and store: develop of forge.etsi.org, downloaded once per run
+# (etsi-suite) and gated by its baseline of known failures
+# (conformance/etsi-baseline/<cell>.txt, dev/etsi-baseline.py). With forge
+# unreachable the cells take the copy of an earlier run; only without one is
+# the official suite skipped, not gated. Our copy gates as before.
 
 on:
   workflow_call:
@@ -59,7 +65,7 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ !github.event.inputs.release }}
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Build + size budget
@@ -74,7 +80,7 @@ jobs:
           retention-days: 3
 
   etsi-cell:
-    # Parallel cells, each running ALL 10 suites serially through the SAME
+    # Parallel cells, each running ALL 11 suites serially through the SAME
     # pipeline (with the between-suite state-reset pairing). The
     # single-broker cells run bus=local as always; the two -nats cells run
     # the role-split fleet (ROLES_SPLIT=1) with the containers rolling in
@@ -175,6 +181,164 @@ jobs:
           echo "gate(${{ matrix.cell }}) = $gate"
           [ "$gate" = PASS ]
 
+  etsi-suite:
+    # One download from forge for every cell: seven at once, each with the
+    # whole history, ran into the fetch timeout on a slow day and turned
+    # single cells red. The cache holds the last copy for a day forge is
+    # down; etsi-upstream.txt names the commit a cell ran.
+    name: Download the official ETSI suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: etsi-mirror
+          key: etsi-suite-${{ github.run_id }}
+          restore-keys: etsi-suite-
+      - id: mirror
+        run: |
+          if head=$(dev/etsi-upstream.sh mirror etsi-mirror); then
+            echo "Official ETSI suite: $head" >> "$GITHUB_STEP_SUMMARY"
+            echo "key=etsi-suite-${head%% *}" >> "$GITHUB_OUTPUT"
+            tar cf etsi-mirror.tar etsi-mirror
+          else
+            echo "::warning::no copy of the official ETSI suite; each cell tries forge itself"
+          fi
+      - if: steps.mirror.outputs.key != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: official-suite-mirror
+          path: etsi-mirror.tar
+          retention-days: 1
+      - if: steps.mirror.outputs.key != '' && steps.mirror.outputs.key != steps.cache.outputs.cache-matched-key
+        uses: actions/cache/save@v6
+        with:
+          path: etsi-mirror
+          key: ${{ steps.mirror.outputs.key }}
+
+  etsi-upstream-cell:
+    # The official suite runs code this repository does not control (its
+    # Robot files, Python libraries and requirements.txt, fetched at run
+    # time), so it gets its own job: read-only token, no secrets in its env,
+    # checkout without persisted credentials. Same cells, same image
+    # artifact as etsi-cell; it adds runners, not wall-clock.
+    name: ${{ matrix.cell }} (official ETSI suite)
+    needs: [build, build-wasm, etsi-suite]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs['build-wasm'].result == 'success' || needs['build-wasm'].result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        # the same cells as etsi-cell, both presets
+        include: >-
+          ${{ inputs.preset == 'quick'
+          && fromJSON('[
+               { "cell": "file",      "store": "file" },
+               { "cell": "postgres",  "store": "postgres" },
+               { "cell": "timescale", "store": "timescale" }
+             ]')
+          || fromJSON('[
+               { "cell": "memory",    "store": "memory" },
+               { "cell": "file",      "store": "file" },
+               { "cell": "postgres",  "store": "postgres" },
+               { "cell": "timescale", "store": "timescale" },
+               { "cell": "postgres-nats",  "store": "postgres",  "roles": "1" },
+               { "cell": "timescale-nats", "store": "timescale", "roles": "1" },
+               { "cell": "wasm-file", "store": "file", "wasm": "1" }
+             ]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.roles && 120 || 90 }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Load the image built once for all stores
+        if: ${{ !matrix.wasm }}
+        uses: actions/download-artifact@v8
+        with:
+          name: antares-image
+
+      - if: ${{ !matrix.wasm }}
+        run: docker load < antares-image.tgz
+
+      - name: Fetch the wasm bundle built once for this run
+        if: ${{ matrix.wasm }}
+        uses: actions/download-artifact@v8
+        with:
+          name: antares-wasm-pkg
+          path: www/pkg
+      - name: Build the shim image (wasm cell)
+        if: ${{ matrix.wasm }}
+        run: docker build -f Dockerfile.wasm -t antares-wasm-local:latest .
+
+      - name: The official suite downloaded once for this run
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: official-suite-mirror
+
+      - name: Run the official suite through the ONE pipeline
+        # Clones develop's HEAD into a temp dir (removed at the end) and
+        # installs its requirements under a 7-day release cooldown.
+        env:
+          TESTSUITE: etsi
+          ETSI_RESULTS_DIR: results/upstream-${{ matrix.cell }}
+          ETSI_BASELINE_CELL: ${{ matrix.cell }}
+          PIP_UPLOADED_PRIOR_TO: P7D
+          STORE: ${{ matrix.store }}
+          ROLES_SPLIT: ${{ matrix.roles || '0' }}
+          ROLL_DURING_RUN: ${{ matrix.roles || '0' }}
+          WASM: ${{ matrix.wasm || '0' }}
+          WASM_DOCKER: ${{ matrix.wasm || '0' }}
+          SKIP_BUILD: "1"
+          STOP_ON_ERROR: "0"
+          CALLBACK_HOST: localhost
+        run: |
+          if [ -f etsi-mirror.tar ]; then
+            tar xf etsi-mirror.tar
+            export ETSI_MIRROR="$PWD/etsi-mirror"
+          fi
+          ./dev/etsi-pipeline.sh || true
+
+      - name: Upload cell results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ETSI-upstream-cell-${{ matrix.cell }}
+          path: |
+            results/upstream-${{ matrix.cell }}/run-summary.md
+            results/upstream-${{ matrix.cell }}/gate-status.txt
+            results/upstream-${{ matrix.cell }}/baseline-*
+            results/upstream-${{ matrix.cell }}/etsi-upstream.txt
+            results/upstream-${{ matrix.cell }}/upstream-changed.*
+            results/upstream-${{ matrix.cell }}/tp-status.csv
+            results/upstream-${{ matrix.cell }}/failures.csv
+            results/upstream-${{ matrix.cell }}/resource-samples.csv
+            results/upstream-${{ matrix.cell }}/resource-by-test.csv
+            results/upstream-${{ matrix.cell }}/roll-loop.log
+            results/upstream-${{ matrix.cell }}/*-console.log
+            results/upstream-${{ matrix.cell }}/**/log.html
+            results/upstream-${{ matrix.cell }}/**/report.html
+          retention-days: 7
+
+      - name: Gate — no regression against the baseline
+        # PASS is green; SKIPPED (forge unreachable), NOBASELINE (no baseline
+        # file for this cell yet) and STALE (the baseline commit is gone
+        # upstream) report without gating; FAIL or no status is red.
+        run: |
+          gate=$(cat "results/upstream-${{ matrix.cell }}/baseline-status.txt" 2>/dev/null || echo MISSING)
+          echo "baseline gate(${{ matrix.cell }}) = $gate"
+          cat "results/upstream-${{ matrix.cell }}/baseline-report.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          case "$gate" in PASS|SKIPPED|NOBASELINE|STALE) ;; *) exit 1 ;; esac
+
   etsi-aggregate:
     # Fold the store results into ONE downloadable bundle + ONE report: per-store
     # tables (pass/fail/skip + RSS/CPU rollups), the combined per-second
@@ -182,7 +346,7 @@ jobs:
     # list. The single required status check; any red/missing cell fails it.
     name: Matrix summary
     if: always()
-    needs: etsi-cell
+    needs: [etsi-cell, etsi-upstream-cell]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -190,16 +354,42 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download all cell results
-        uses: actions/download-artifact@v8
-        with:
-          pattern: ETSI-cell-*
-          path: cells
+      - name: Collect every cell (a re-run on top of the earlier bundle)
+        # Both suites: ETSI-cell-* (ours) and ETSI-upstream-cell-* (official),
+        # each in its own directory. A re-run of one cell finds only that
+        # cell's artifact (the first attempt's summary deleted the others once
+        # they were in its bundle), so start from that bundle and replace the
+        # cells that ran again; a bundle of one re-run cell once went to Pages.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          BUNDLE: ${{ inputs.preset == 'quick' && 'ETSI-quick-results' || 'ETSI-matrix-results' }}
+        run: |
+          set -euo pipefail
+          mkdir -p cells
+          arts=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --paginate \
+            -q '.artifacts[] | select(.expired | not) | "\(.id) \(.name)"')
+          prev=$(echo "$arts" | awk -v b="$BUNDLE" '$2 == b {print $1}' | sort -n | tail -1)
+          if [ -n "$prev" ]; then
+            gh api "repos/$REPO/actions/artifacts/$prev/zip" > prev.zip
+            unzip -q prev.zip -d cells
+            rm prev.zip
+          fi
+          echo "$arts" | awk '$2 ~ /^ETSI-(upstream-)?cell-/' | while read -r id name; do
+            rm -rf "cells/$name"
+            mkdir -p "cells/$name"
+            gh api "repos/$REPO/actions/artifacts/$id/zip" > cell.zip
+            unzip -q cell.zip -d "cells/$name"
+            rm cell.zip
+          done
+          ls cells
 
       - name: Fold the cells into the combined bundle + report
         # Gate result captured, not enforced here — the bundle must upload
         # and the summary must render even when cells are red.
         env:
+          TESTSUITE: both
           STORES: >-
             ${{ inputs.preset == 'quick'
             && 'file postgres timescale'
@@ -234,7 +424,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
-            --paginate -q '.artifacts[] | select(.name | startswith("ETSI-cell-")) | .id' |
+            --paginate -q '.artifacts[] | select(.name | startswith("ETSI-cell-") or startswith("ETSI-upstream-cell-")) | .id' |
           while read -r id; do
             gh api --method DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
           done

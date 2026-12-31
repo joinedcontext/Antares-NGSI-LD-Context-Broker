@@ -8,6 +8,7 @@
 
 use crate::negotiate::*;
 use crate::state::AppState;
+use antares_model::datetime::DateTimeExt;
 use antares_model::{NgsiError, TenantId};
 use antares_store::CurrentStateDriverExt;
 use antares_store::Kind;
@@ -16,8 +17,8 @@ use axum::response::Response;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
-/// Per-tenant EntityMap cap (every buffer bounded); earliest-expiring evicted.
-pub(crate) const MAX_MAPS_PER_TENANT: usize = 512;
+/// Per-tenant EntityMap cap ([`crate::bounds::MAX_ENTITY_MAPS_PER_TENANT`]).
+pub(crate) use crate::bounds::MAX_ENTITY_MAPS_PER_TENANT as MAX_MAPS_PER_TENANT;
 
 /// Default lifetime when the client suggests none — 5.5.14: "the caching
 /// strategy and expiry time … depend on implementation specific
@@ -29,10 +30,8 @@ pub(crate) const DEFAULT_LIFETIME_SECS: i64 = 3600;
 /// Source, possibly overriding the requested duration".
 pub(crate) const MAX_LIFETIME_SECS: i64 = 86_400;
 
-pub(crate) fn dt(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&chrono::Utc))
+pub(crate) fn dt(s: &str) -> Option<time::OffsetDateTime> {
+    antares_model::datetime::parse(s)
 }
 
 /// Record whose map this is, so 5.5.14's "cannot be accessed" covers a map
@@ -72,7 +71,7 @@ fn map_live(doc: &Value) -> bool {
     doc.get("expiresAt")
         .and_then(Value::as_str)
         .and_then(dt)
-        .is_some_and(|e| e > chrono::Utc::now())
+        .is_some_and(|e| e > time::OffsetDateTime::now_utc())
 }
 
 /// 4.22 for EntityMaps: a map a read will not serve is a map nothing can
@@ -171,35 +170,53 @@ pub(crate) async fn map_put(
     // the store refuses leaves the ceiling unenforceable, and an unbounded
     // buffer is not the safer half of that choice: the write is refused.
     if st.store.get(tenant, Kind::EntityMap, &id).await?.is_none() {
-        let existing = st.store.list(tenant, Kind::EntityMap).await?;
-        if existing.len() >= MAX_MAPS_PER_TENANT {
-            // eviction order is a heuristic — earliest expiresAt string wins
-            if let Some(victim) = existing
-                .iter()
-                .min_by(|a, b| {
-                    a["expiresAt"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(b["expiresAt"].as_str().unwrap_or(""))
-                })
-                .and_then(|d| d.get("id").and_then(Value::as_str))
-            {
-                st.store.delete(tenant, Kind::EntityMap, victim).await?;
-            }
+        // the count alone, without reading a map
+        let (_, held) = st.store.list_slice(tenant, Kind::EntityMap, 0, 0).await?;
+        if held >= MAX_MAPS_PER_TENANT {
+            evict_one_map(st, tenant, &doc).await?;
         }
     }
-    let updated = st
-        .store
-        .mutate(tenant, Kind::EntityMap, &id, |d| {
-            *d = doc.clone();
-            Ok::<_, std::convert::Infallible>(())
-        })
-        .await?
-        .is_some();
-    if !updated {
-        st.store.create(tenant, Kind::EntityMap, &id, doc).await?;
+    st.store.upsert(tenant, Kind::EntityMap, &id, doc).await?;
+    Ok(())
+}
+
+/// Make room for `new` in a Tenant at its ceiling: the map of `new`'s own
+/// subject that expires first goes, and only a subject holding none takes
+/// the Tenant's earliest. One subject filling the ceiling then recycles its
+/// own maps instead of ending the transactions of every other subject.
+async fn evict_one_map(st: &AppState, tenant: &TenantId, new: &Value) -> Result<(), NgsiError> {
+    let subject = new.get(crate::policy::SUBJECT_MEMBER);
+    let mut own: Option<(Option<time::OffsetDateTime>, String)> = None;
+    let mut any: Option<(Option<time::OffsetDateTime>, String)> = None;
+    crate::csource::walk_docs(st, tenant, Kind::EntityMap, |d| {
+        let Some(id) = d.get("id").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        // an unreadable expiry sorts first: no read serves that map
+        let at = d.get("expiresAt").and_then(Value::as_str).and_then(dt);
+        let earlier = |held: &Option<(Option<_>, String)>| held.as_ref().is_none_or(|h| at < h.0);
+        if earlier(&any) {
+            any = Some((at, id.to_owned()));
+        }
+        if d.get(crate::policy::SUBJECT_MEMBER) == subject && earlier(&own) {
+            own = Some((at, id.to_owned()));
+        }
+        Ok(())
+    })
+    .await?;
+    if let Some((_, victim)) = own.or(any) {
+        st.store.delete(tenant, Kind::EntityMap, &victim).await?;
     }
     Ok(())
+}
+
+/// 5.5.6 TooManyResults for a query whose candidate set is larger than one
+/// EntityMap holds: the map fixes every later page to its ids (5.5.14), so a
+/// map cut at the cap would leave the rest unreachable without a word.
+pub(crate) fn map_too_wide(cap: usize) -> NgsiError {
+    NgsiError::TooManyResults(format!(
+        "the query matches more than the {cap} Entities one EntityMap holds; narrow it"
+    ))
 }
 
 /// 6.4.3.2-1: "the actual expiresAt time of the EntityMap shall be set by
@@ -207,9 +224,9 @@ pub(crate) async fn map_put(
 /// duration": every writer of a map's expiresAt goes through this. An
 /// absent or unreadable expiry is left alone: 5.5.14 keeps it unusable.
 fn clamp_expiry(doc: &mut Value) {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let ceiling = now
-        .checked_add_signed(chrono::Duration::seconds(MAX_LIFETIME_SECS))
+        .checked_add(time::Duration::seconds(MAX_LIFETIME_SECS))
         .unwrap_or(now);
     if doc
         .get("expiresAt")
@@ -218,15 +235,14 @@ fn clamp_expiry(doc: &mut Value) {
         .is_some_and(|e| e > ceiling)
     {
         if let Some(o) = doc.as_object_mut() {
-            o.insert(
-                "expiresAt".into(),
-                json!(ceiling.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-            );
+            o.insert("expiresAt".into(), json!(ceiling.to_utc_millis()));
         }
     }
 }
 
-/// 5.14.2.4: set the expiresAt of a map as it is stored now, clamped;
+/// 5.14.2.4: set the expiresAt of a map as it is stored now, to the instant
+/// asked for (the broker's ceiling binds the lifetime it assigns, 5.2.39; how
+/// many maps a Tenant holds is what [`MAX_MAPS_PER_TENANT`] bounds);
 /// `false` when the map is gone (a deleted map is not resurrected).
 pub(crate) async fn map_set_expiry(
     st: &AppState,
@@ -234,15 +250,11 @@ pub(crate) async fn map_set_expiry(
     id: &str,
     expires: &str,
 ) -> Result<bool, NgsiError> {
-    let mut want = json!({"expiresAt": expires});
-    clamp_expiry(&mut want);
     Ok(st
         .store
         .mutate(tenant, Kind::EntityMap, id, |d| {
             if let Some(o) = d.as_object_mut() {
-                if let Some(e) = want.get("expiresAt") {
-                    o.insert("expiresAt".into(), e.clone());
-                }
+                o.insert("expiresAt".into(), json!(expires));
             }
             Ok::<_, std::convert::Infallible>(())
         })
@@ -332,12 +344,12 @@ pub(crate) fn expires_at(params: &HashMap<String, String>) -> Result<String, Ngs
             .clamp(1, MAX_LIFETIME_SECS),
         None => DEFAULT_LIFETIME_SECS,
     };
-    // `secs` is clamped to MAX_LIFETIME_SECS above, far inside chrono's range.
-    let now = chrono::Utc::now();
+    // `secs` is clamped to MAX_LIFETIME_SECS above, far inside the range of a DateTime.
+    let now = time::OffsetDateTime::now_utc();
     Ok(now
-        .checked_add_signed(chrono::Duration::seconds(secs))
+        .checked_add(time::Duration::seconds(secs))
         .unwrap_or(now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .to_utc_millis())
 }
 
 /// 5.14.1.4 / 5.14.2.4 / 5.14.3.4: every /entityMaps/{id} method opens the
@@ -407,10 +419,11 @@ pub(crate) async fn merge_and_store_map(
         ("createEntityMapQueryEntity", "entityMaps")
     };
     let mut linked = Map::new();
-    // 5.5.13 local=true: no Context Source Registration is considered, so
-    // nothing merges in and linkedMaps stays empty.
-    if params.get("local").map(String::as_str) != Some("true") {
-        let split = params.get("splitEntities").map(String::as_str) == Some("true");
+    // 5.5.13 local=true (and type=*, which implies it, Table 6.4.3.2-1): no
+    // Context Source Registration is considered, so nothing merges in and
+    // linkedMaps stays empty.
+    if crate::federation::active(params) {
+        let split = crate::federation::split_entities(params);
         for (reg_id, remote) in
             crate::federation::fed_entity_maps(st, tenant, headers, ctx, params, split, op, path)
                 .await?
@@ -722,20 +735,20 @@ mod tests {
     /// for; an unparseable duration is BadRequestData.
     #[test]
     fn clause_5_14_4_expires_at_is_broker_bounded() {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let at = |p: &[(&str, &str)]| {
             let s = expires_at(&params(p)).expect("expiry");
             dt(&s).expect("RFC 3339 expiry")
         };
         let default = at(&[]);
         assert!(
-            (default - now).num_seconds() >= DEFAULT_LIFETIME_SECS - 5
-                && (default - now).num_seconds() <= DEFAULT_LIFETIME_SECS + 5,
+            (default - now).whole_seconds() >= DEFAULT_LIFETIME_SECS - 5
+                && (default - now).whole_seconds() <= DEFAULT_LIFETIME_SECS + 5,
             "no suggestion → the default lifetime"
         );
         let capped = at(&[("entityMapLifetime", "P30D")]);
         assert!(
-            (capped - now).num_seconds() <= MAX_LIFETIME_SECS,
+            (capped - now).whole_seconds() <= MAX_LIFETIME_SECS,
             "a client cannot exceed the broker ceiling"
         );
         let zero = at(&[("entityMapLifetime", "PT0S")]);
@@ -791,8 +804,8 @@ mod tests {
         doc["entityMap"] = json!({"urn:a": ["@none"], "urn:b": ["@none"]});
         map_put(&st, &t, doc).await.expect("stored");
         let read_by_page = map_read(&st, &t, id).await.expect("map");
-        let later = (chrono::Utc::now() + chrono::Duration::seconds(3000))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let later =
+            (time::OffsetDateTime::now_utc() + time::Duration::seconds(3000)).to_utc_millis();
         assert!(map_set_expiry(&st, &t, id, &later).await.expect("update"));
         assert_ne!(read_by_page["expiresAt"], json!(later));
         map_prune(&st, &t, id, &["urn:a".to_owned()])
@@ -830,8 +843,8 @@ mod tests {
         json!({
             "id": id,
             "type": "EntityMap",
-            "expiresAt": (chrono::Utc::now() + chrono::Duration::seconds(600))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "expiresAt": (time::OffsetDateTime::now_utc() + time::Duration::seconds(600))
+                .to_utc_millis(),
             "entityMap": {},
             "linkedMaps": {},
         })
@@ -923,6 +936,53 @@ mod tests {
         );
     }
 
+    /// At the ceiling a new map evicts the earliest map of its own subject,
+    /// not another subject's that happens to expire first.
+    #[tokio::test]
+    async fn a_full_registry_evicts_the_creating_subjects_map_first() {
+        let st = AppState::new("antares-em-evict".into());
+        let t = TenantId::default();
+        // inside the lifetime ceiling, so the stored expiries stay apart
+        let at = |m: u32| {
+            (time::OffsetDateTime::now_utc() + time::Duration::minutes(i64::from(m) + 1))
+                .to_utc_millis()
+        };
+        let with = |id: &str, who: &str, m: u32| {
+            let mut doc = live_map(id);
+            doc["expiresAt"] = json!(at(m));
+            doc[crate::policy::SUBJECT_MEMBER] = json!({"x-user": who});
+            doc
+        };
+        // another subject's map expires first of all
+        map_put(&st, &t, with("urn:ngsi-ld:entitymap:b", "b", 0))
+            .await
+            .expect("stored");
+        for i in 1..MAX_MAPS_PER_TENANT {
+            let id = format!("urn:ngsi-ld:entitymap:a{i:04}");
+            let m = u32::try_from(i % 50).expect("small") + 1;
+            map_put(&st, &t, with(&id, "a", m)).await.expect("stored");
+        }
+        map_put(&st, &t, with("urn:ngsi-ld:entitymap:new", "a", 59))
+            .await
+            .expect("stored");
+        let held = |id: &'static str| {
+            let st = st.clone();
+            let t = t.clone();
+            async move { st.store.get(&t, Kind::EntityMap, id).await.expect("get") }
+        };
+        assert!(
+            held("urn:ngsi-ld:entitymap:b").await.is_some(),
+            "another subject's map was evicted"
+        );
+        assert!(held("urn:ngsi-ld:entitymap:new").await.is_some());
+        let (_, n) = st
+            .store
+            .list_slice(&t, Kind::EntityMap, 0, 0)
+            .await
+            .expect("count");
+        assert_eq!(n, MAX_MAPS_PER_TENANT);
+    }
+
     /// 5.5.14 + Table 6.4.3.2-1: "the actual expiresAt time of the EntityMap
     /// shall be set by the Context Broker or Context Source, possibly
     /// overriding the requested duration" — the 5.14.2.4 update path writes a
@@ -932,7 +992,7 @@ mod tests {
     async fn clause_5_5_14_stored_expiry_never_exceeds_the_broker_ceiling() {
         let st = AppState::new("antares-em-clamp".into());
         let t = TenantId::default();
-        let ceiling = chrono::Utc::now() + chrono::Duration::seconds(MAX_LIFETIME_SECS);
+        let ceiling = time::OffsetDateTime::now_utc() + time::Duration::seconds(MAX_LIFETIME_SECS);
         let far = "urn:ngsi-ld:entitymap:far";
         let mut doc = live_map(far);
         doc["expiresAt"] = json!("2099-01-01T00:00:00.000Z");
@@ -942,10 +1002,13 @@ mod tests {
             .expect("a clamped map is still live");
         let at = dt(stored["expiresAt"].as_str().expect("expiresAt")).expect("RFC 3339 expiry");
         assert!(
-            at <= ceiling + chrono::Duration::seconds(5),
+            at <= ceiling + time::Duration::seconds(5),
             "a client cannot pin an EntityMap past the broker ceiling: {at}"
         );
-        assert!(at > chrono::Utc::now(), "the map stays usable: {at}");
+        assert!(
+            at > time::OffsetDateTime::now_utc(),
+            "the map stays usable: {at}"
+        );
         // an expiry inside the ceiling is stored verbatim, not rewritten
         let near = "urn:ngsi-ld:entitymap:near";
         let doc = live_map(near);

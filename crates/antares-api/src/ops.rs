@@ -2,6 +2,12 @@
 //! The broker's operational surface (`Admin`): health, readiness, metrics, the tenant list, size and purge, and the dead-letter admin.
 
 use super::*;
+// Clock rule: std Instant panics on wasm32; web-time is the std re-export
+// natively and performance.now() in the browser.
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 /// The broker's own operational surface: health, readiness, metrics, the
 /// tenant list and purge, and the dead-letter admin. Health and readiness
@@ -116,7 +122,6 @@ pub const GIT_HASH: &str = env!("ANTARES_GIT_HASH");
 /// listener stops accepting.
 pub(super) async fn health(
     axum::extract::State(state): axum::extract::State<AppState>,
-    headers: axum::http::HeaderMap,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
     // Drain: the load balancer decides on the STATUS CODE, so draining has
     // to be a 503 — a 200 body saying "DRAINING" would keep traffic arriving.
@@ -206,9 +211,6 @@ pub(super) async fn health(
     body.insert("notificationSchemes".into(), state.sinks.schemes().into());
     // Notifications the delivery policy gave up on (this process, since start).
     body.insert("deadLetters".into(), notify::dead_letters_written().into());
-    // Each stored view, loaded or invalid with the reason.
-    // only the view reports below read the credential
-    drop(headers);
     // Changes the bounded matcher queue dropped (this process, since start).
     body.insert("changesDropped".into(), notify::changes_dropped().into());
     // Panics absorbed at the notification-task boundary, each one a change
@@ -264,16 +266,32 @@ pub(super) fn redact_letter(l: &mut serde_json::Value) {
         let redacted = serde_json::Value::String(notify::redact_userinfo(u));
         letter.insert("uri".into(), redacted);
     }
+    let redacted = || serde_json::Value::String("[redacted]".into());
     for member in ["receiverInfo", "notifierInfo", "headers"] {
-        let Some(pairs) = letter
-            .get_mut(member)
-            .and_then(serde_json::Value::as_array_mut)
-        else {
+        let Some(held) = letter.get_mut(member) else {
+            continue;
+        };
+        // a pair is blanked in each shape it may be stored in; anything else
+        // is blanked whole, so an unexpected shape never lists a value
+        let Some(pairs) = held.as_array_mut() else {
+            *held = redacted();
             continue;
         };
         for pair in pairs {
-            if let Some(v) = pair.get_mut(1) {
-                *v = serde_json::Value::String("[redacted]".into());
+            match pair {
+                serde_json::Value::Array(kv) if kv.len() == 2 => {
+                    if let Some(v) = kv.get_mut(1) {
+                        *v = redacted();
+                    }
+                }
+                serde_json::Value::Object(o) if o.contains_key("key") => {
+                    for (k, v) in o.iter_mut() {
+                        if k != "key" {
+                            *v = redacted();
+                        }
+                    }
+                }
+                other => *other = redacted(),
             }
         }
     }
@@ -311,19 +329,33 @@ pub(super) async fn dead_letters_list(
             }
         },
     };
-    let mut letters = match st
-        .store
-        .list(&tenant, antares_store::Kind::DeadLetter)
-        .await
-    {
-        Ok(l) => l,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    if let Some(sid) = q.get("subscription") {
-        letters.retain(|l| l["subscriptionId"].as_str() == Some(sid.as_str()));
+    // Newest first. The letters are walked page by page and only the newest
+    // `limit` are held, so the listing neither reads every letter at once
+    // (the read that refuses past its row ceiling) nor holds them.
+    let sid = q.get("subscription").map(String::as_str);
+    fn last_at(l: &serde_json::Value) -> Option<&str> {
+        l.get("lastAt").and_then(serde_json::Value::as_str)
     }
-    letters.sort_by(|a, b| b["lastAt"].as_str().cmp(&a["lastAt"].as_str()));
-    letters.truncate(limit);
+    let newest = |ls: &mut Vec<serde_json::Value>| {
+        ls.sort_by(|a, b| last_at(b).cmp(&last_at(a)));
+        ls.truncate(limit);
+    };
+    let mut letters: Vec<serde_json::Value> = Vec::new();
+    let walked = crate::csource::walk_docs(&st, &tenant, antares_store::Kind::DeadLetter, |l| {
+        let of = l.get("subscriptionId").and_then(serde_json::Value::as_str);
+        if sid.is_none_or(|s| of == Some(s)) {
+            letters.push(l);
+            if letters.len() >= limit.saturating_mul(2) {
+                newest(&mut letters);
+            }
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(e) = walked {
+        return ApiError::from(e).into_response();
+    }
+    newest(&mut letters);
     for l in &mut letters {
         redact_letter(l);
     }
@@ -514,7 +546,7 @@ pub const TENANT_BYTES_RETRY: std::time::Duration = std::time::Duration::from_se
 
 /// One tenant's entry in [`crate::state::Shared::tenant_bytes`]: when it was
 /// written and the size, `None` while it is measured or after it failed.
-pub type BytesEntry = (std::time::Instant, Option<serde_json::Value>);
+pub type BytesEntry = (Instant, Option<serde_json::Value>);
 
 /// What a size read takes from the cache: `Some(answer)` while an entry is
 /// fresh (a measured size for [`TENANT_BYTES_TTL`], a failure or a
@@ -524,7 +556,7 @@ pub type BytesEntry = (std::time::Instant, Option<serde_json::Value>);
 pub(super) fn bytes_cached_or_claim(
     map: &mut std::collections::HashMap<String, BytesEntry>,
     tenant: &str,
-    now: std::time::Instant,
+    now: Instant,
 ) -> Option<Option<serde_json::Value>> {
     if let Some((at, v)) = map.get(tenant) {
         let ttl = if v.is_some() {
@@ -550,9 +582,7 @@ pub(super) async fn tenant_bytes(st: &AppState, tenant: &TenantId) -> Option<ser
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    if let Some(answer) =
-        bytes_cached_or_claim(&mut cache(), tenant.as_str(), std::time::Instant::now())
-    {
+    if let Some(answer) = bytes_cached_or_claim(&mut cache(), tenant.as_str(), Instant::now()) {
         return answer;
     }
     let measured = async {
@@ -573,10 +603,7 @@ pub(super) async fn tenant_bytes(st: &AppState, tenant: &TenantId) -> Option<ser
             None
         }
     };
-    cache().insert(
-        tenant.as_str().to_owned(),
-        (std::time::Instant::now(), v.clone()),
-    );
+    cache().insert(tenant.as_str().to_owned(), (Instant::now(), v.clone()));
     v
 }
 
@@ -682,6 +709,7 @@ pub(super) async fn tenant_purge(
         // term mappings).
         crate::contexts::purge_tenant(&st, &tenant).await?;
         st.temporal.purge_tenant(&tenant).await?;
+        crate::history::forget_last_rows(&st, &tenant, None);
         st.store.purge_tenant(&tenant).await?;
         st.known_tenants.forget(&tenant);
         if let Some(sync) = &st.sub_sync {

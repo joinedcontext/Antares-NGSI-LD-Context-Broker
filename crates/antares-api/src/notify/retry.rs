@@ -11,6 +11,18 @@ pub(crate) fn dead_letters_written() -> u64 {
     DEAD_LETTERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Retry chains one broker runs at once, and one tenant's share of them
+/// (bounds.rs). A failed notification past them is settled at once: its dead
+/// letter is written instead of a chain that would hold its payload for the
+/// policy's age (ADR-0015 parks what the policy cannot deliver; this parks
+/// what the broker cannot hold).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use crate::bounds::RETRY_CHAINS_PER_TENANT;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) static RETRY_SHARES: std::sync::LazyLock<super::throttle::TenantShares> =
+    std::sync::LazyLock::new(|| super::throttle::TenantShares::new(RETRY_CHAINS_PER_TENANT));
+
 /// The retries the delivery policy grants after a failed first attempt,
 /// then the settlement: lastSuccess/status ok on success, a dead letter
 /// when the policy is exhausted.
@@ -27,11 +39,28 @@ pub(super) async fn retry_and_settle(
     first_err: String,
 ) {
     let policy = st.delivery;
+    // Clock rule: std Instant panics on wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
     let started = std::time::Instant::now();
+    #[cfg(target_arch = "wasm32")]
+    let started = web_time::Instant::now();
     let first_at = now_iso();
     let mut made = 1u32;
     let mut last_err = first_err.clone();
-    while let Some(delay) = policy.next_delay(made, started.elapsed()) {
+    // the tenant's share first, then one of the broker's chains
+    let slot = RETRY_SHARES
+        .of(tenant)
+        .try_acquire_owned()
+        .ok()
+        .and_then(|share| Some((share, st.retry_slots.try_acquire().ok()?)));
+    if slot.is_none() {
+        last_err = "no retry slot free; settled after the first attempt".into();
+    }
+    while let Some(delay) = slot
+        .is_some()
+        .then(|| policy.next_delay(made, started.elapsed()))
+        .flatten()
+    {
         tokio::time::sleep(delay).await;
         // the subscription may have gone, or its endpoint may have tripped
         // the breaker meanwhile — a retry is still one more attempt
@@ -46,6 +75,11 @@ pub(super) async fn retry_and_settle(
             return;
         }
         made = made.saturating_add(1);
+        // an open breaker sends nothing: the attempt fails as the first did
+        if st.egress.is_open(tenant.as_str(), uri) {
+            last_err = "circuit open".into();
+            continue;
+        }
         match send_outbound(st, tenant, uri, timeout_ms, &outbound).await {
             Ok(()) => {
                 st.egress.record_success(tenant.as_str(), uri);

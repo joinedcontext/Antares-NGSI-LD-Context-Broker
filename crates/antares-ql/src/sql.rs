@@ -31,19 +31,12 @@
 
 use crate::{CmpOp, QNode, QValue};
 
-/// The comparable-value members, in `eval::comparable_value` order. That
-/// function returns the FIRST present member; we OR over all of them, which
-/// is identical for valid NGSI-LD (an attribute instance carries exactly one)
-/// and only diverges for a document that is already invalid.
-const VALUE_KEYS: &[&str] = &[
-    "value",
-    "object",
-    "languageMap",
-    "vocab",
-    "json",
-    "valueList",
-    "objectList",
-];
+/// The comparable-value members, in `eval::comparable_value` order: the
+/// one list antares-jsonld keeps. That function returns the FIRST present
+/// member; we OR over all of them, which is identical for valid NGSI-LD (an
+/// attribute instance carries exactly one) and only diverges for a document
+/// that is already invalid.
+const VALUE_KEYS: &[(&str, &[&str])] = antares_jsonld::VALUE_MEMBERS;
 
 /// The members whose value a client may write as a JSON-LD typed value
 /// (annex C.6) — `eval::push_target` unwraps exactly these. A JsonProperty
@@ -195,8 +188,15 @@ pub fn value_or_filter(
     let mut parts = Vec::with_capacity(ARMS);
     let steps = VALUE_KEYS
         .iter()
+        .map(|(k, _)| k)
         .filter(|k| objects || !matches!(**k, "object" | "objectList"))
-        .map(|k| format!(".\"{k}\""))
+        // 4.9: a LanguageProperty's target value is a value of ANY of its
+        // languageMap pairs (`eval::terminal`), so a compare reads the map's
+        // values; existence keeps the member itself, as an empty map exists
+        .map(|k| match (*k, filter) {
+            ("languageMap", Some(_)) => ".\"languageMap\".*".to_owned(),
+            _ => format!(".\"{k}\""),
+        })
         // C.6: a value written as a JSON-LD typed value carries it under
         // `@value`, and `eval::untyped` compares that member — one more
         // step for the members that can hold one.
@@ -252,6 +252,11 @@ fn path_expr(path: &[String], expand: &dyn Fn(&str) -> String) -> Option<String>
 }
 
 fn cmp_filter(op: CmpOp, want: &QValue) -> Option<String> {
+    // `eval::compare` reads a DateTime as an instant, whatever its fraction
+    // of seconds; a jsonpath string compare reads its spelling
+    if !matches!(op, CmpOp::Pattern | CmpOp::NotPattern) && names_an_instant(want) {
+        return None;
+    }
     // 4.9 ValueList / Range (CompEqualityValue). Only `==` compiles:
     // - Eq+List p.90 is "identical to ANY of the list values" — an OR of
     //   equality filters, existential like jsonpath's lax arrays. Exact.
@@ -323,6 +328,16 @@ fn cmp_filter(op: CmpOp, want: &QValue) -> Option<String> {
     })
 }
 
+/// Whether `want` holds a DateTime or a Time, which `eval::eval_q` compares
+/// by instant and no text comparison can stand in for.
+pub fn names_an_instant(want: &QValue) -> bool {
+    match want {
+        QValue::Str(s) => crate::eval::temporal_key(s).is_some(),
+        QValue::List(vals) => vals.iter().any(names_an_instant),
+        _ => false,
+    }
+}
+
 fn literal(v: &QValue) -> Option<String> {
     Some(match v {
         // a jsonpath value is NUL-terminated text in the database, so a NUL
@@ -370,13 +385,37 @@ const MAX_PUSHED_PATTERN: usize = 128;
 /// never matches a newline, in Rust it does), POSIX `[:…:]` classes, inline
 /// flags `(?…)`, a NUL, and every pattern Rust itself refuses.
 /// `like_regex` without flags keeps `.` off newlines and `^`/`$` at the
-/// ends of the string, which are the crate's defaults.
+/// ends of the string, which are the crate's defaults. A quantifier with no
+/// atom to repeat is refused too: Postgres answers "quantifier operand
+/// invalid" for one at the start, after `(`, `|`, `^` or `$`, or after
+/// another quantifier (`a**`, `a+*`), where Rust reads it; only the `?`
+/// that makes a quantifier lazy may follow one.
 fn pushable_pattern(p: &str) -> bool {
     if p.is_empty() || p.len() > MAX_PUSHED_PATTERN || crate::regex::compile(p).is_err() {
         return false;
     }
+    /// What the previous token leaves for a quantifier to apply to.
+    enum Prev {
+        /// nothing: the start, `(`, `|`, `^`, `$`
+        NoOperand,
+        /// an atom a quantifier may repeat
+        Atom,
+        /// a quantifier, which a `?` may still make lazy
+        Quantifier,
+        /// a lazy quantifier: nothing may follow it
+        Lazy,
+    }
+    let mut prev = Prev::NoOperand;
     let mut chars = p.chars().peekable();
     while let Some(c) = chars.next() {
+        prev = match (c, &prev) {
+            ('*' | '+' | '?', Prev::NoOperand | Prev::Lazy) => return false,
+            ('?', Prev::Quantifier) => Prev::Lazy,
+            ('*' | '+', Prev::Quantifier) => return false,
+            ('*' | '+' | '?', Prev::Atom) => Prev::Quantifier,
+            ('(' | '|' | '^' | '$', _) => Prev::NoOperand,
+            _ => Prev::Atom,
+        };
         match c {
             '\\' | '{' | '}' | '\0' => return false,
             '(' if chars.peek() == Some(&'?') => return false,
@@ -514,6 +553,28 @@ mod tests {
     fn quoting_escapes_what_would_break_the_jsonpath() {
         assert_eq!(jsonpath_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
         assert_eq!(jsonpath_string("l\n"), "\"l\\n\"");
+    }
+
+    /// 4.9: a bare LanguageProperty name compares the values of its
+    /// languageMap (as `eval::terminal` does), not the map object, which no
+    /// scalar ever equals; existence still reads the member itself.
+    #[test]
+    fn a_language_map_compares_its_values() {
+        let lm = |q: &str| {
+            c(q).expect("compiles")
+                .binds
+                .into_iter()
+                .find(|b| b.contains("languageMap"))
+                .expect("languageMap arm")
+        };
+        assert_eq!(
+            lm(r#"color=="red""#),
+            "$.\"https://uri.etsi.org/ngsi-ld/default-context/color\"[*].\"languageMap\".* ? (@ == \"red\")"
+        );
+        assert_eq!(
+            lm("color"),
+            "$.\"https://uri.etsi.org/ngsi-ld/default-context/color\"[*].\"languageMap\""
+        );
     }
 
     #[test]
@@ -673,6 +734,27 @@ mod tests {
             &"a".repeat(MAX_PUSHED_PATTERN + 1),
         ] {
             assert!(!pushable_pattern(p), "{p}");
+        }
+    }
+
+    /// A quantifier with nothing to repeat is an error to Postgres
+    /// ("quantifier operand invalid") where Rust reads it: such a pattern
+    /// stays in memory instead of failing the statement. The lazy `?` after
+    /// a quantifier is the one stacking both accept.
+    #[test]
+    fn stacked_quantifier_pattern_stays_in_memory() {
+        for p in ["a**", "a+*", "a*+", "^*", "$*", "a|*", "(*a)", "a*??"] {
+            if ::regex::Regex::new(p).is_ok() {
+                assert!(!pushable_pattern(p), "{p}");
+            }
+        }
+        assert!(
+            ::regex::Regex::new("a**").is_ok(),
+            "fixture: Rust accepts it"
+        );
+        assert!(!pushable_pattern("a**"));
+        for p in ["a*?", "a+?", "a??", "(a)*", "[ab]+", "x.*y"] {
+            assert!(pushable_pattern(p), "{p}");
         }
     }
 

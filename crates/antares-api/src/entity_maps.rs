@@ -77,11 +77,19 @@ pub async fn update_entity_map(
             NgsiError::BadRequestData("EntityMap fragment must be a JSON object".into())
         })?;
         let gone = || NgsiError::ResourceNotFound(format!("EntityMap {id} not found"));
-        map_get(&st, &tenant, &id).await?.ok_or_else(gone)?;
+        let held = map_get(&st, &tenant, &id).await?.ok_or_else(gone)?;
+        let own = crate::policy::belongs_to(&held, &crate::policy::subject_of(&tenant, &headers));
         if let Some(e) = obj.get("expiresAt") {
             let s = e.as_str().filter(|s| dt(s).is_some()).ok_or_else(|| {
                 NgsiError::BadRequestData("expiresAt must be a DateTime (4.6.3)".into())
             })?;
+            // 5.5.14: another component may only extend the expiry; one
+            // that shortens it would delete a map only its creator may
+            // delete (5.14.3), so the map is as inaccessible as on retrieve
+            let stored = held.get("expiresAt").and_then(Value::as_str).and_then(dt);
+            if !own && dt(s) <= stored {
+                return Err(gone().into());
+            }
             // only the member this update names, onto the map as stored now
             if !map_set_expiry(&st, &tenant, &id, s).await? {
                 return Err(gone().into());
@@ -159,13 +167,20 @@ async fn create_map(
             allowed_create_params()
         };
         // The Query object is folded into the parameters BEFORE 6.3.20 runs:
-        // a member it carries is a parameter of this request.
-        let vp = match &body {
-            Some(b) => query_body_params(b, &params, temporal)?,
-            None => params,
+        // a member it carries is a parameter of this request. 6.3.5: an
+        // ld+json body brings its own @context, a JSON body takes the Link.
+        let (vp, ctx) = match &body {
+            Some(b) => {
+                let parsed = parse_body(&st, &headers, b, BodyKind::Standard).await?;
+                (
+                    query_body_params(&parsed.value, &params, temporal)?,
+                    parsed.ctx,
+                )
+            }
+            None => (params, request_context(&st.loader, &headers).await?),
         };
         // ADR-0020: the engine is shown the query the map pages
-        let named = crate::entities::ReadMembers::of(&st, &headers, &vp).await;
+        let named = crate::entities::ReadMembers::with_ctx(&st, &vp, &ctx);
         let filter = gate!(
             st, &tenant, &headers, if temporal { "5.14.5" } else { "5.14.4" },
             q: named.q.as_ref(),
@@ -177,7 +192,6 @@ async fn create_map(
         .await?;
         check_params(&vp, &allowed)?;
         let accept = parse_accept(&headers)?;
-        let ctx = request_context(&st.loader, &headers).await?;
         // 5.14.4/5.14.5: the map is the id set of the query it was built
         // from, so it is built from the NARROWED query — an id the subject
         // may not see never enters the map it will page through.
@@ -186,7 +200,9 @@ async fn create_map(
         } else {
             crate::entities::build_query_map(&st, &tenant, &headers, &ctx, &vp, &filter).await?
         };
-        let mut resp = created_response(doc, &ctx, accept, &tenant);
+        // 6.3.6: the json answer's Link names the @context it was compacted in
+        let served = crate::contexts::linkable(&st, &tenant, &ctx, accept).await?;
+        let mut resp = created_response(doc, &served, accept, &tenant);
         filter.mark(&st.host_alias, resp.headers_mut());
         Ok::<_, ApiError>(resp)
     };
@@ -196,12 +212,10 @@ async fn create_map(
 /// 5.2.23: a Query object stands in for the query parameters. Its members are
 /// folded into them, so one rule serves both forms of every Create EntityMap.
 fn query_body_params(
-    body: &Bytes,
+    q: &Value,
     params: &HashMap<String, String>,
     temporal: bool,
 ) -> ApiResult<HashMap<String, String>> {
-    let q: Value = serde_json::from_slice(body)
-        .map_err(|e| NgsiError::InvalidRequest(format!("body is not valid JSON: {e}")))?;
     if q.get("type").and_then(Value::as_str) != Some("Query") {
         return Err(NgsiError::BadRequestData("body type must be Query".into()).into());
     }
@@ -273,8 +287,9 @@ mod tests {
 
     /// 5.14.4.4 + 5.5.9.3: the EntityMap holds the CANDIDATE identifiers a
     /// later paginated request re-checks, so building one must not depend on
-    /// materializing the tenant's whole match set. The candidate set is
-    /// bounded by the broker ceiling, exactly as the temporal twin is.
+    /// materializing the tenant's whole match set, and a map cut at the
+    /// ceiling would fix later pages to part of the answer (5.5.14): a match
+    /// set past it is refused, one within it is mapped whole.
     #[tokio::test]
     async fn clause_5_14_4_query_map_candidate_set_is_bounded() {
         let mut st = AppState::new("antares-em-bound".into());
@@ -282,6 +297,7 @@ mod tests {
         let t = TenantId::default();
         for i in 0..40 {
             let id = format!("urn:ngsi-ld:Vehicle:{i:03}");
+            let ty = if i < 8 { "Vehicle" } else { "Truck" };
             st.store
                 .create(
                     &t,
@@ -289,41 +305,34 @@ mod tests {
                     &id,
                     json!({
                         "id": id,
-                        "type": ["https://uri.etsi.org/ngsi-ld/default-context/Vehicle"],
+                        "type": [format!("https://uri.etsi.org/ngsi-ld/default-context/{ty}")],
                     }),
                 )
                 .await
                 .expect("seed");
         }
-        let doc = build_query_map(
-            &st,
-            &t,
-            &HeaderMap::new(),
-            &antares_jsonld::Context::default(),
-            &params(&[("type", "Vehicle"), ("local", "true")]),
-            &crate::policy::Filter::default(),
-        )
-        .await
-        .expect("EntityMap");
+        let map = |ty: &'static str| {
+            let st = st.clone();
+            let t = t.clone();
+            async move {
+                build_query_map(
+                    &st,
+                    &t,
+                    &HeaderMap::new(),
+                    &antares_jsonld::Context::default(),
+                    &params(&[("type", ty), ("local", "true")]),
+                    &crate::policy::Filter::default(),
+                )
+                .await
+            }
+        };
+        let doc = map("Vehicle").await.expect("EntityMap");
         let emap = doc["entityMap"].as_object().expect("entityMap object");
-        assert!(!emap.is_empty(), "the matching entities are candidates");
-        assert!(
-            emap.len() <= st.max_limit,
-            "the candidate set is unbounded: {} entries for a ceiling of {}",
-            emap.len(),
-            st.max_limit
-        );
+        assert_eq!(emap.len(), 8, "a match set at the ceiling is mapped whole");
+        let too_wide = map("Truck").await.expect_err("refused past the ceiling");
+        assert_eq!(too_wide.into_response().status(), StatusCode::FORBIDDEN);
         // a query that matches nothing must not pick up unrelated entities
-        let none = build_query_map(
-            &st,
-            &t,
-            &HeaderMap::new(),
-            &antares_jsonld::Context::default(),
-            &params(&[("type", "Ship"), ("local", "true")]),
-            &crate::policy::Filter::default(),
-        )
-        .await
-        .expect("EntityMap");
+        let none = map("Ship").await.expect("EntityMap");
         assert_eq!(none["entityMap"], json!({}));
     }
 

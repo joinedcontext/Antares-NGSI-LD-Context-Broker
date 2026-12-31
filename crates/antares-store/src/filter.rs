@@ -4,6 +4,7 @@
 //! reference. Pure data — no SQL, no I/O; the memory arm consumes these
 //! filters too, it just never gets a `decided` outcome.
 
+use antares_model::datetime::DateTimeExt;
 use serde_json::Value;
 
 pub use antares_ql::geo::{GeoSpec, Rel, LOCATION_IRI};
@@ -243,11 +244,23 @@ pub fn expired_at(v: &Value, now: &str) -> bool {
     let Some(e) = v.get("expiresAt").and_then(Value::as_str) else {
         return false;
     };
-    let instant = |s: &str| chrono::DateTime::parse_from_rfc3339(&canonical_datetime(s)).ok();
     match (instant(e), instant(now)) {
         (Some(exp), Some(n)) => exp < n,
         _ => e < now,
     }
+}
+
+/// A stored DateTime as an instant: 4.6.3 allows a comma seconds-fraction,
+/// which RFC 3339 parsing refuses, so it is canonicalized first. `None` when
+/// it is no DateTime.
+pub fn instant(s: &str) -> Option<time::OffsetDateTime> {
+    antares_model::datetime::parse(&canonical_datetime(s))
+}
+
+/// The UTC-Z millisecond stamp the stores judge 4.22 against, the form the
+/// read boundary compares `expiresAt` with.
+pub fn now_utc() -> String {
+    time::OffsetDateTime::now_utc().to_utc_millis()
 }
 
 /// 4.6.3: "In requests, also a comma instead of a decimal point may be used
@@ -278,23 +291,54 @@ pub fn strip_expired(doc: &mut Value, now: &str) -> bool {
     if expired_at(doc, now) {
         return true;
     }
+    strip_expired_instances(doc, now);
+    false
+}
+
+/// 4.22 on a document a statement has already admitted as a live Entity:
+/// only its expired attribute instances go, sub-attribute instances included
+/// (an Attribute left with none is removed), the document itself stays, so a
+/// page keeps the length its statement gave it. The one pruner: the read
+/// boundary strips with it and the stores' sweeps rewrite with it. Returns
+/// whether anything went.
+///
+/// An Entity's Attributes are its members other than
+/// `antares_model::ENTITY_META_KEYS`; inside an instance only an IRI-named
+/// member is a sub-attribute (a `value` may itself be an array of objects).
+pub fn strip_expired_instances(doc: &mut Value, now: &str) -> bool {
+    strip_instances(doc, now, &|k: &str| {
+        !antares_model::ENTITY_META_KEYS.contains(&k)
+    })
+}
+
+fn strip_instances(doc: &mut Value, now: &str, attribute: &dyn Fn(&str) -> bool) -> bool {
+    let mut changed = false;
     if let Some(obj) = doc.as_object_mut() {
         let mut empty: Vec<String> = Vec::new();
         for (k, v) in obj.iter_mut() {
-            let Some(arr) = v.as_array_mut().filter(|_| k.contains(':')) else {
+            let Some(arr) = v.as_array_mut().filter(|_| attribute(k)) else {
                 continue;
             };
             let before = arr.len();
-            arr.retain_mut(|inst| !strip_expired(inst, now));
-            if before > 0 && arr.is_empty() {
-                empty.push(k.clone());
+            arr.retain_mut(|inst| {
+                if expired_at(inst, now) {
+                    return false;
+                }
+                changed |= strip_instances(inst, now, &|k: &str| k.contains(':'));
+                true
+            });
+            if arr.len() != before {
+                changed = true;
+                if arr.is_empty() {
+                    empty.push(k.clone());
+                }
             }
         }
         for k in empty {
             obj.remove(&k);
         }
     }
-    false
+    changed
 }
 
 /// What a temporal query produced. `paged` = LIMIT/OFFSET (and the

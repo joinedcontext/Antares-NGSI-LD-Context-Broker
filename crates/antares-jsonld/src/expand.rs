@@ -293,7 +293,7 @@ pub fn expand_entity(
             .as_str()
             .filter(|s| is_null_removal || parse_datetime(s))
             .ok_or_else(|| bad("expiresAt must be an ISO 8601 DateTime"))?;
-        out.insert("expiresAt".into(), Value::String(s.to_owned()));
+        out.insert("expiresAt".into(), Value::String(point_fraction(s)));
     }
 
     // 4.8: with sys expansion the ENTITY-level system timestamps survive —
@@ -625,22 +625,27 @@ fn expand_attribute(
     }
 }
 
+/// The value-defining member of each attribute type (4.5.2.2) and the
+/// types that own it, in the order the 4.9 evaluator reads a target value
+/// (`value` first). The one list: expansion's prohibited-member check, the
+/// instance sniff, and antares-ql's SQL arms and evaluator all derive from
+/// it, so a new attribute type is added here once.
+pub const VALUE_MEMBERS: &[(&str, &[&str])] = &[
+    ("value", &["Property", "GeoProperty"]),
+    ("object", &["Relationship"]),
+    ("languageMap", &["LanguageProperty"]),
+    ("vocab", &["VocabProperty"]),
+    ("json", &["JsonProperty"]),
+    ("valueList", &["ListProperty"]),
+    ("objectList", &["ListRelationship"]),
+];
+
 fn looks_like_instance(v: &Value) -> bool {
     v.as_object().is_some_and(|o| {
         o.get("type")
             .and_then(Value::as_str)
             .is_some_and(|t| ATTR_TYPES.contains(&t))
-            || [
-                "value",
-                "object",
-                "languageMap",
-                "vocab",
-                "json",
-                "valueList",
-                "objectList",
-            ]
-            .iter()
-            .any(|k| o.contains_key(*k))
+            || VALUE_MEMBERS.iter().any(|(k, _)| o.contains_key(*k))
     })
 }
 
@@ -660,16 +665,7 @@ fn check_prohibited_members(
     out: &mut Map<String, Value>,
 ) -> Result<(), NgsiError> {
     let bad = NgsiError::BadRequestData;
-    const VALUE_OWNERS: &[(&str, &[&str])] = &[
-        ("value", &["Property", "GeoProperty"]),
-        ("object", &["Relationship"]),
-        ("languageMap", &["LanguageProperty"]),
-        ("json", &["JsonProperty"]),
-        ("vocab", &["VocabProperty"]),
-        ("valueList", &["ListProperty"]),
-        ("objectList", &["ListRelationship"]),
-    ];
-    for (m, owners) in VALUE_OWNERS {
+    for (m, owners) in VALUE_MEMBERS {
         if obj.contains_key(*m) && !owners.contains(&attr_type) {
             return Err(bad(format!(
                 "attribute {name}: {m} is not allowed on a {attr_type} (4.5.2.2)"
@@ -857,6 +853,70 @@ fn expand_common_members(
     Ok(())
 }
 
+/// 4.5.3: a Relationship's `object` is a URI, or a non-empty array of
+/// URIs; the NGSI-LD Null passes under `allow_null`. The one check the
+/// full-instance and the partial-update fragment paths share.
+fn check_object(name: &str, objv: &Value, opts: ExpandOpts) -> Result<(), NgsiError> {
+    let bad = NgsiError::BadRequestData;
+    match objv {
+        Value::String(s) => {
+            if !(opts.allow_null && s == "urn:ngsi-ld:null") {
+                antares_model::EntityId::new(s)
+                    .map_err(|_| bad(format!("attribute {name}: object must be a URI")))?;
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for s in items {
+                let s = s
+                    .as_str()
+                    .ok_or_else(|| bad(format!("attribute {name}: object entries must be URIs")))?;
+                antares_model::EntityId::new(s)
+                    .map_err(|_| bad(format!("attribute {name}: object must be a URI")))?;
+            }
+        }
+        _ => return Err(bad(format!("attribute {name}: invalid object"))),
+    }
+    Ok(())
+}
+
+/// 4.5.22.2/4.5.22.3: objectList is an ordered array of Relationship
+/// objects — `{"object": <URI>}` objects (normalized) or bare URI strings
+/// (concise). Internal form is bare URIs; the normalized output shape is
+/// restored at compaction. The `[null]` deletion form (single NGSI-LD Null)
+/// passes through under allow_null.
+fn object_list(name: &str, l: &Value, opts: ExpandOpts) -> Result<Value, NgsiError> {
+    let bad = NgsiError::BadRequestData;
+    match l {
+        _ if opts.allow_null && is_ngsi_null_list(l) => Ok(l.clone()),
+        Value::Array(items) => {
+            let mut uris = Vec::with_capacity(items.len());
+            for it in items {
+                let uri = match it {
+                    Value::String(s) => s.as_str(),
+                    Value::Object(o)
+                        if o.len() == 1 && o.get("object").is_some_and(Value::is_string) =>
+                    {
+                        o["object"].as_str().unwrap_or_default()
+                    }
+                    _ => {
+                        return Err(bad(format!(
+                            "attribute {name}: objectList entries must be URIs \
+                             or {{\"object\": <URI>}} objects"
+                        )))
+                    }
+                };
+                antares_model::EntityId::new(uri)
+                    .map_err(|_| bad(format!("attribute {name}: objectList entry is not a URI")))?;
+                uris.push(Value::String(uri.to_owned()));
+            }
+            Ok(Value::Array(uris))
+        }
+        _ => Err(bad(format!(
+            "attribute {name}: objectList must be an array"
+        ))),
+    }
+}
+
 /// Expand a single instance (normalized or concise) to normalized form.
 ///
 /// This is where the 4.2.2 Meta Model's own SHALLs are enforced: "An NGSI-LD
@@ -888,6 +948,12 @@ fn expand_instance(
     let obj = match v {
         Value::Object(o) => o,
         // concise: primitive / array value ⇒ Property
+        // a JSON null is no value in the concise form either (4.5.2)
+        Value::Null => {
+            return Err(bad(format!(
+                "attribute {name}: JSON null is not a valid value (use \"urn:ngsi-ld:null\")"
+            )))
+        }
         prim => {
             check_value_nulls(name, prim, opts)?;
             return Ok(json!({"type": "Property", "value": prim.clone()}));
@@ -1038,24 +1104,7 @@ fn expand_instance(
             let objv = obj
                 .get("object")
                 .ok_or_else(|| bad(format!("attribute {name}: Relationship needs object")))?;
-            match objv {
-                Value::String(s) => {
-                    if !(opts.allow_null && s == "urn:ngsi-ld:null") {
-                        antares_model::EntityId::new(s)
-                            .map_err(|_| bad(format!("attribute {name}: object must be a URI")))?;
-                    }
-                }
-                Value::Array(items) if !items.is_empty() => {
-                    for s in items {
-                        let s = s.as_str().ok_or_else(|| {
-                            bad(format!("attribute {name}: object entries must be URIs"))
-                        })?;
-                        antares_model::EntityId::new(s)
-                            .map_err(|_| bad(format!("attribute {name}: object must be a URI")))?;
-                    }
-                }
-                _ => return Err(bad(format!("attribute {name}: invalid object"))),
-            }
+            check_object(name, objv, opts)?;
             out.insert("object".into(), objv.clone());
         }
         "LanguageProperty" => {
@@ -1113,52 +1162,20 @@ fn expand_instance(
             if !l.is_array() && !(opts.allow_null && is_ngsi_null(l)) {
                 return Err(bad(format!("attribute {name}: valueList must be an array")));
             }
+            // 5.5.7: no user @context below the top level, inside a list's
+            // values as inside a Property value
+            if embeds_context(l) {
+                return Err(bad(format!(
+                    "attribute {name}: embedded @context is not allowed (4.5.1/5.5.7)"
+                )));
+            }
             out.insert("valueList".into(), l.clone());
         }
         "ListRelationship" => {
-            // 4.5.22.2/4.5.22.3: objectList is an ordered array of
-            // Relationship objects — {"object": <URI>} objects (normalized)
-            // or bare URI strings (concise). Internal form is bare URIs; the
-            // normalized output shape is restored at compaction. The [null]
-            // deletion form (single NGSI-LD Null) passes through under
-            // allow_null.
             let l = obj
                 .get("objectList")
                 .ok_or_else(|| bad(format!("attribute {name}: needs objectList")))?;
-            let normalized = match l {
-                _ if opts.allow_null && is_ngsi_null_list(l) => l.clone(),
-                Value::Array(items) => {
-                    let mut uris = Vec::with_capacity(items.len());
-                    for it in items {
-                        let uri = match it {
-                            Value::String(s) => s.as_str(),
-                            Value::Object(o)
-                                if o.len() == 1
-                                    && o.get("object").is_some_and(Value::is_string) =>
-                            {
-                                o["object"].as_str().unwrap_or_default()
-                            }
-                            _ => {
-                                return Err(bad(format!(
-                                    "attribute {name}: objectList entries must be URIs \
-                                     or {{\"object\": <URI>}} objects"
-                                )))
-                            }
-                        };
-                        antares_model::EntityId::new(uri).map_err(|_| {
-                            bad(format!("attribute {name}: objectList entry is not a URI"))
-                        })?;
-                        uris.push(Value::String(uri.to_owned()));
-                    }
-                    Value::Array(uris)
-                }
-                _ => {
-                    return Err(bad(format!(
-                        "attribute {name}: objectList must be an array"
-                    )))
-                }
-            };
-            out.insert("objectList".into(), normalized);
+            out.insert("objectList".into(), object_list(name, l, opts)?);
         }
         // 4.5.2 closes the set of Attribute types, and `attr_type` is
         // either a member of ATTR_TYPES or one of the inferred literals
@@ -1373,7 +1390,14 @@ fn is_language_tag(tag: &str) -> bool {
 /// inference happens (a fragment `{providedBy: …}` patches the sub-attribute,
 /// it is not a concise Property value).
 pub fn expand_attr_fragment(obj: &Map<String, Value>, ctx: &Context) -> Result<Value, NgsiError> {
+    /// the attribute name the member checks report: a fragment has none
+    const FRAGMENT: &str = "fragment";
     let bad = NgsiError::BadRequestData;
+    let opts = ExpandOpts {
+        fragment: true,
+        allow_null: true,
+        ..Default::default()
+    };
     let mut out = Map::new();
     for (k, v) in obj {
         match k.as_str() {
@@ -1405,7 +1429,7 @@ pub fn expand_attr_fragment(obj: &Map<String, Value>, ctx: &Context) -> Result<V
                     .as_str()
                     .filter(|s| parse_datetime(s))
                     .ok_or_else(|| bad(format!("invalid {k} in fragment")))?;
-                out.insert(k.clone(), Value::String(sdt.to_owned()));
+                out.insert(k.clone(), Value::String(point_fraction(sdt)));
             }
             "value" => {
                 if v.is_null() {
@@ -1417,6 +1441,15 @@ pub fn expand_attr_fragment(obj: &Map<String, Value>, ctx: &Context) -> Result<V
                     return Err(bad("\"urn:ngsi-ld:null\" inside a compound value is only \
                          allowed in merge fragments (5.5.4)"
                         .into()));
+                }
+                // the value rules a full Property instance obeys
+                if let Some(vo) = v.as_object().filter(|o| o.contains_key("@value")) {
+                    check_value_object(FRAGMENT, vo, ctx)?;
+                }
+                if embeds_context(v) {
+                    return Err(bad(
+                        "embedded @context is not allowed in a fragment (4.5.1/5.5.7)".into(),
+                    ));
                 }
                 out.insert("value".into(), v.clone());
             }
@@ -1434,22 +1467,52 @@ pub fn expand_attr_fragment(obj: &Map<String, Value>, ctx: &Context) -> Result<V
             {
                 return Err(bad("invalid languageMap in fragment (4.5.18.2)".into()));
             }
+            // 10.2.5.4/5.5.12: a null (either form) removes the member from
+            // the patched instance (`removes_member`), whatever the member
+            _ if RESERVED_MEMBERS.contains(&k.as_str()) && (v.is_null() || is_ngsi_null(v)) => {
+                out.insert(k.clone(), v.clone());
+            }
+            // 5.5.7: the rest of the reserved members are held to the rules,
+            // and expanded the way, a full instance's are — or one PATCH
+            // stores a Relationship target that is no URI, an objectList
+            // outside the bare-URI internal form, or a short-term vocab that
+            // a create would have stored as an IRI
+            "object" => {
+                check_object(FRAGMENT, v, opts)?;
+                out.insert(k.clone(), v.clone());
+            }
+            "objectList" => {
+                out.insert(k.clone(), object_list(FRAGMENT, v, opts)?);
+            }
+            "vocab" => {
+                out.insert(k.clone(), expand_terms(FRAGMENT, k, v, ctx)?);
+            }
+            "valueList" if !(v.is_array() || is_ngsi_null_list(v)) => {
+                return Err(bad("valueList in fragment must be an array".into()));
+            }
+            // 5.5.7, as for a fragment's value
+            "valueList" if embeds_context(v) => {
+                return Err(bad(
+                    "embedded @context is not allowed in a fragment (4.5.1/5.5.7)".into(),
+                ));
+            }
+            "unitCode" | "lang" | "valueType" | "objectType" => {
+                // the fragment may carry no type; Table 5.2.32-1's literal
+                // langString then still reads as the LanguageProperty's
+                let attr_type = match obj.get("type").and_then(Value::as_str) {
+                    Some(t) => t,
+                    None if v.as_str() == Some("langString") => "LanguageProperty",
+                    None => "",
+                };
+                let one = Map::from_iter([(k.clone(), v.clone())]);
+                expand_common_members(FRAGMENT, &one, attr_type, ctx, opts, &mut out)?;
+            }
             _ if RESERVED_MEMBERS.contains(&k.as_str()) => {
                 out.insert(k.clone(), v.clone());
             }
             _ => {
                 let iri = expand_attr_name(k, ctx)?;
-                let instances = expand_attribute(
-                    k,
-                    v,
-                    &ctx.within(&iri),
-                    ExpandOpts {
-                        fragment: true,
-                        allow_null: true,
-                        ..Default::default()
-                    },
-                    1,
-                )?;
+                let instances = expand_attribute(k, v, &ctx.within(&iri), opts, 1)?;
                 // 4.5.5.1: one Attribute name = one member of the fragment.
                 if out.insert(iri.clone(), Value::Array(instances)).is_some() {
                     return Err(bad(format!(
@@ -1540,10 +1603,19 @@ fn check_ring(v: &Value) -> Result<(), String> {
     if a.len() < 4 {
         return Err(format!("linear ring has {} positions (minimum 4)", a.len()));
     }
-    if a.first() != a.last() {
+    a.iter().try_for_each(check_position)?;
+    // RFC 7946 3.1.6: the first and last positions "MUST contain identical
+    // values": compared as numbers, so `100` closes a ring opened at `100.0`
+    let same = |p: Option<&Value>, q: Option<&Value>| -> bool {
+        let coords = |v: Option<&Value>| -> Option<Vec<f64>> {
+            v?.as_array()?.iter().map(Value::as_f64).collect()
+        };
+        matches!((coords(p), coords(q)), (Some(x), Some(y)) if x == y)
+    };
+    if !same(a.first(), a.last()) {
         return Err("linear ring is not closed (first != last position)".into());
     }
-    a.iter().try_for_each(check_position)
+    Ok(())
 }
 
 fn each(v: &Value, what: &str, f: impl FnMut(&Value) -> Result<(), String>) -> Result<(), String> {
@@ -1636,7 +1708,7 @@ pub fn parse_datetime(s: &str) -> bool {
     }
     // real calendar date/time, not just digits in the right slots
     let normalized = format!("{seconds}Z");
-    chrono::DateTime::parse_from_rfc3339(&normalized).is_ok()
+    antares_model::datetime::parse(&normalized).is_some()
 }
 
 /// A DateTime `parse_datetime` accepted, with a comma fraction separator
@@ -2197,6 +2269,19 @@ mod tests {
         }
     }
 
+    /// RFC 7946 3.1.6: a ring is closed when its first and last positions
+    /// hold identical VALUES, whatever their JSON spelling; a ring that is
+    /// open is still refused.
+    #[test]
+    fn ring_closed_by_an_equal_number_in_another_spelling() {
+        let c = serde_json::json!([[[100, 0], [101, 0], [101, 1], [100.0, 0.0]]]);
+        assert!(check_geometry("Polygon", &c).is_ok());
+        let open = serde_json::json!([[[100, 0], [101, 0], [101, 1], [100.5, 0.0]]]);
+        assert!(check_geometry("Polygon", &open).is_err());
+        let short = serde_json::json!([[[100, 0], [101, 0], [101, 1], [100]]]);
+        assert!(check_geometry("Polygon", &short).is_err());
+    }
+
     /// 4.6.3: the fraction separator is "a decimal point"; "In requests, also
     /// a comma ... may be used", so what is stored, and later answered, uses
     /// the point (Coraine datetime_comma_separator).
@@ -2209,6 +2294,22 @@ mod tests {
         let p = &out["https://uri.etsi.org/ngsi-ld/default-context/p"][0];
         assert_eq!(p["observedAt"], "2026-04-28T10:00:00.5Z");
         assert_eq!(p["expiresAt"], "2099-01-01T00:00:00.25Z");
+        // the Entity's own expiresAt (4.22) and an attribute fragment's
+        // members are stored the same way
+        let doc = serde_json::json!({"id": "urn:a", "type": "T",
+            "expiresAt": "2099-01-01T00:00:00,5Z"});
+        let out = expand_entity(doc.as_object().unwrap(), &core(), ExpandOpts::default())
+            .expect("expand");
+        assert_eq!(out["expiresAt"], "2099-01-01T00:00:00.5Z");
+        let f = serde_json::json!({"value": 1, "observedAt": "2026-04-28T10:00:00,5Z",
+            "expiresAt": "2099-01-01T00:00:00,25Z"});
+        let out = expand_attr_fragment(f.as_object().unwrap(), &core()).expect("fragment");
+        assert_eq!(out["observedAt"], "2026-04-28T10:00:00.5Z");
+        assert_eq!(out["expiresAt"], "2099-01-01T00:00:00.25Z");
+        // negative: the null that removes the member is passed on untouched
+        let f = serde_json::json!({"observedAt": "urn:ngsi-ld:null"});
+        let out = expand_attr_fragment(f.as_object().unwrap(), &core()).expect("fragment");
+        assert_eq!(out["observedAt"], "urn:ngsi-ld:null");
     }
 
     /// 4.5.18.2: languageMap is "a JSON object"; a partial update fragment
@@ -3707,6 +3808,30 @@ mod clause_5_2_36 {
         let attr = &ok["https://uri.etsi.org/ngsi-ld/default-context/readings"][0];
         assert_eq!(attr["type"], "ListProperty");
     }
+
+    /// 5.5.7: a user @context lives at the top level only; a ListProperty's
+    /// values may not carry one, in a full attribute or in a fragment, any
+    /// more than a Property value may.
+    #[test]
+    fn a_list_value_may_not_embed_a_context() {
+        let embedded = json!([{"@context": {"a": "http://evil/a"}, "a": 1}]);
+        assert!(
+            expand(with_list(
+                json!({"type": "ListProperty", "valueList": embedded.clone()})
+            ))
+            .is_err(),
+            "a full ListProperty"
+        );
+        let fragment = json!({"type": "ListProperty", "valueList": embedded});
+        assert!(
+            expand_attr_fragment(
+                fragment.as_object().expect("obj"),
+                &std::sync::Arc::new(crate::core_context()),
+            )
+            .is_err(),
+            "a fragment"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4019,6 +4144,43 @@ mod reserved_member_guards {
         let out = expand_attr_fragment(frag.as_object().expect("obj"), &core())
             .expect("a URI datasetId is valid");
         assert_eq!(out["datasetId"], "urn:ngsi-ld:Dataset:a");
+    }
+
+    /// 4.2.2: "An NGSI-LD Value shall be either a rdfs:Literal or a node
+    /// object", and the normalized `{"value": null}` is refused for it: the
+    /// concise `"a": null` is the same Property and is refused the same way,
+    /// on every input, rather than stored with a null value.
+    #[test]
+    fn concise_json_null_is_not_stored_as_a_property_value() {
+        for opts in [
+            ExpandOpts::default(),
+            ExpandOpts {
+                fragment: true,
+                allow_null: true,
+                merge: true,
+                ..ExpandOpts::default()
+            },
+        ] {
+            for doc in [
+                json!({"id": "urn:ngsi-ld:T:1", "type": "T", "speed": null}),
+                json!({"id": "urn:ngsi-ld:T:1", "type": "T", "speed": {"type": "Property", "value": null}}),
+            ] {
+                let r = expand_entity(doc.as_object().expect("obj"), &core(), opts);
+                assert!(
+                    matches!(r, Err(NgsiError::BadRequestData(_))),
+                    "{doc} with {opts:?}: {r:?}"
+                );
+            }
+        }
+        // negative: a concise value that is not null is still a Property
+        let doc = json!({"id": "urn:ngsi-ld:T:1", "type": "T", "speed": 0});
+        let out = expand_entity(
+            doc.as_object().expect("obj"),
+            &core(),
+            ExpandOpts::default(),
+        )
+        .expect("a concise 0 is a value");
+        assert!(out.to_string().contains("\"value\":0"), "{out}");
     }
 
     /// 5.2.1: "In all other cases, implementations shall raise an error of
@@ -4641,6 +4803,52 @@ mod edges {
                             "https://uri.etsi.org/ngsi-ld/default-context/s":
                                 {"type": "Property", "value": 2}}))
         .is_err());
+    }
+
+    /// 5.5.7 + 4.5.3/4.5.22: a partial-update fragment's reserved members
+    /// obey the rules a full instance's do — a Relationship target is a
+    /// URI, an objectList holds the bare-URI internal form, vocab and
+    /// objectType are expanded — or one PATCH stores what a create refuses.
+    #[test]
+    fn a_fragment_holds_reserved_members_to_the_instance_rules() {
+        let ctx = std::sync::Arc::new(crate::core_context());
+        let frag = |v: Value| expand_attr_fragment(v.as_object().expect("obj"), &ctx);
+        for bad in [
+            json!({"object": "not a uri"}),
+            json!({"object": 5}),
+            json!({"unitCode": 7}),
+            json!({"lang": ["fr"]}),
+            json!({"objectList": [5]}),
+            json!({"objectList": "urn:a"}),
+            json!({"valueList": 5}),
+            json!({"vocab": 5}),
+            json!({"value": {"@value": 1, "x": 2}}),
+            json!({"value": {"a": {"@context": "https://e/c"}}}),
+        ] {
+            assert!(frag(bad.clone()).is_err(), "{bad}");
+        }
+        let out = frag(json!({"vocab": "non-commercial"})).expect("vocab");
+        assert_eq!(
+            out["vocab"],
+            "https://uri.etsi.org/ngsi-ld/default-context/non-commercial"
+        );
+        let out = frag(json!({"objectList": [{"object": "urn:a"}, "urn:b"]})).expect("list");
+        assert_eq!(out["objectList"], json!(["urn:a", "urn:b"]));
+        let out = frag(json!({"objectType": "Parking", "object": "urn:a"})).expect("rel");
+        assert_eq!(
+            out["objectType"],
+            "https://uri.etsi.org/ngsi-ld/default-context/Parking"
+        );
+        // the deletion forms still remove the member (10.2.5.4)
+        for null in [json!("urn:ngsi-ld:null"), Value::Null] {
+            for k in ["object", "unitCode", "lang", "vocab", "objectType", "json"] {
+                let one = Value::Object(Map::from_iter([(k.to_owned(), null.clone())]));
+                let out = frag(one).unwrap_or_else(|e| panic!("{k}: {e:?}"));
+                assert_eq!(out[k], null, "{k}");
+            }
+        }
+        let out = frag(json!({"objectList": ["urn:ngsi-ld:null"]})).expect("list deletion");
+        assert_eq!(out["objectList"], json!(["urn:ngsi-ld:null"]));
     }
 
     #[test]

@@ -100,7 +100,7 @@ async fn batch_write(
         any_created: false,
     };
     run.decide(headers, &mut items).await?;
-    let (spec, fwd_items) = batch_spec(&items);
+    let spec = batch_spec(&items);
     let fed_regs = match crate::federation::write_plan(
         st,
         &run.tenant,
@@ -115,6 +115,11 @@ async fn batch_write(
         crate::federation::WritePlan::Forward(regs) => regs,
     };
     run.conds.unforwarded(!fed_regs.is_empty())?;
+    // the forwarded copies are made only when a registration matched
+    let fwd_items = match fed_regs.is_empty() {
+        true => Vec::new(),
+        false => forward_items(&items),
+    };
     let proxies: Vec<&crate::federation::FedReg> =
         fed_regs.iter().filter(|r| r.is_proxy()).collect();
     let (creates, prepped) = run.prep(items, &proxies);
@@ -170,14 +175,31 @@ impl BatchRun<'_> {
     /// would — its id, its types (stored and written), its Attributes and its
     /// expanded body. A refused member lands in E with the AccessDenied
     /// problem and the rest are applied (207); a batch refused whole is the
-    /// 403 it always was. An entry that does not expand is shown by its id
-    /// alone and left to the local arm to report.
+    /// 403 it always was. Each member is expanded as its write expands it; one
+    /// that does not expand cannot be shown, so it lands in E with its error
+    /// and is neither written nor forwarded (deny by default).
     async fn decide(&mut self, headers: &HeaderMap, items: &mut Vec<BatchItem>) -> ApiResult<()> {
         let st = self.st;
         let Some(engine) = &st.policy else {
             return Ok(());
         };
-        let shown = self.pre_images(members(items)).await?;
+        let mut expanded = Vec::with_capacity(items.len());
+        let mut kept = Vec::with_capacity(items.len());
+        for (id, body) in members(items, self.opts.mode) {
+            match body {
+                Ok(body) => {
+                    expanded.push((id, body));
+                    kept.push(true);
+                }
+                Err(e) => {
+                    self.out.errors.push(err_entry(id.as_deref(), &e));
+                    kept.push(false);
+                }
+            }
+        }
+        let mut keep = kept.into_iter();
+        items.retain(|_| keep.next().unwrap_or(true));
+        let shown = self.pre_images(expanded).await?;
         let attrs: Vec<Vec<String>> = shown
             .iter()
             .map(|(_, _, b)| written_attrs(b.as_ref()))
@@ -390,7 +412,11 @@ impl BatchRun<'_> {
                 }
                 Ok::<(), NgsiError>(())
             })
-            .await?;
+            .await;
+        let res = match res {
+            Ok(res) => res,
+            Err(e) => return self.step_failed(&ids, e).map(|()| Vec::new()),
+        };
         crate::history::settle_all(&ids, &res);
         let mut replaces = Vec::new();
         for ((id, expanded), r) in round.iter().zip(res) {
@@ -433,7 +459,11 @@ impl BatchRun<'_> {
                 *doc = replacement(src, doc, ts);
                 Ok::<(), NgsiError>(())
             })
-            .await?;
+            .await;
+        let res = match res {
+            Ok(res) => res,
+            Err(e) => return self.step_failed(&ids, e).map(|()| free),
+        };
         for (id, r) in ids.iter().zip(res) {
             match r {
                 Some(Ok(())) => self.out.succeed(id),
@@ -456,7 +486,10 @@ impl BatchRun<'_> {
         // the loop below only needs the ids, so the batch payload
         // is never deep-cloned on the ingest hot path.
         let ids: Vec<String> = replaces.iter().map(|(id, _)| id.clone()).collect();
-        let flags = self.st.store.batch_upsert(&self.tenant, replaces).await?;
+        let flags = match self.st.store.batch_upsert(&self.tenant, replaces).await {
+            Ok(flags) => flags,
+            Err(e) => return self.step_failed(&ids, e),
+        };
         for (id, created) in ids.into_iter().zip(flags) {
             self.out.succeed(&id);
             if created {
@@ -493,7 +526,11 @@ impl BatchRun<'_> {
                 }
                 Ok::<(), NgsiError>(())
             })
-            .await?;
+            .await;
+        let res = match res {
+            Ok(res) => res,
+            Err(e) => return self.step_failed(&ids, e),
+        };
         crate::history::settle_all(&ids, &res);
         for ((id, _), r) in round.iter().zip(res) {
             match r {
@@ -520,7 +557,10 @@ impl BatchRun<'_> {
             return Ok(());
         }
         let ids: Vec<String> = creates.iter().map(|(id, _)| id.clone()).collect();
-        let flags = self.st.store.batch_create(&self.tenant, creates).await?;
+        let flags = match self.st.store.batch_create(&self.tenant, creates).await {
+            Ok(flags) => flags,
+            Err(e) => return self.step_failed(&ids, e),
+        };
         for (id, created) in ids.into_iter().zip(flags) {
             if created {
                 self.out.succeed(&id);
@@ -531,6 +571,23 @@ impl BatchRun<'_> {
                     &NgsiError::AlreadyExists(format!("entity {id} already exists")),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// A store error in one step (one transaction) of the batch. Before any
+    /// member succeeded it is the request's answer, as it always was; after
+    /// one did, that member's write stands, so the members of this step go to
+    /// E with the error and the batch goes on to its 207 (5.6.7.4, 5.6.8.4:
+    /// a BatchEntityError per Entity whose write failed). A whole-request
+    /// error there told the client nothing was applied, and its retry
+    /// replayed what was.
+    fn step_failed(&mut self, ids: &[String], e: NgsiError) -> Result<(), NgsiError> {
+        if self.out.success.is_empty() {
+            return Err(e);
+        }
+        for id in ids {
+            self.out.errors.push(err_entry(Some(id), &e));
         }
         Ok(())
     }
@@ -576,20 +633,39 @@ impl BatchRun<'_> {
     }
 }
 
-/// Each entry's id and, when it expands, its expanded body: what the engine
-/// is shown of it.
-fn members(items: &[BatchItem]) -> Vec<(Option<String>, Option<Value>)> {
+/// A member's body as [`members`] expands it.
+type Expanded = Result<Option<Value>, NgsiError>;
+
+/// Each entry's id and its body expanded exactly as its write expands it
+/// ([`expand_opts`]): what the engine is shown. `Ok(None)` for an entry
+/// whose `@context` failed (the local arm reports it, and it is never
+/// forwarded); `Err` for one that does not expand.
+fn members(items: &[BatchItem], mode: BatchMode) -> Vec<(Option<String>, Expanded)> {
     items
         .iter()
         .map(|(item, ctx)| {
             let id = item.get("id").and_then(Value::as_str).map(str::to_owned);
             let body = match (item.as_object(), ctx.as_ref()) {
-                (Some(o), Ok(c)) => expand_entity(o, c, ExpandOpts::default()).ok(),
-                _ => None,
+                (Some(o), Ok(c)) => expand_entity(o, c, expand_opts(mode)).map(Some),
+                (None, Ok(_)) => Err(NgsiError::BadRequestData("entity must be an object".into())),
+                (_, Err(_)) => Ok(None),
             };
             (id, body)
         })
         .collect()
+}
+
+/// How a member of a `mode` batch expands; a merge allows the null that
+/// deletes an Attribute.
+fn expand_opts(mode: BatchMode) -> ExpandOpts {
+    let fragment_ok = mode == BatchMode::Merge;
+    ExpandOpts {
+        fragment: false,
+        allow_null: fragment_ok,
+        merge: fragment_ok,
+        temporal: false,
+        ..Default::default()
+    }
 }
 
 /// The Attribute names an expanded member writes.
@@ -597,7 +673,7 @@ fn written_attrs(body: Option<&Value>) -> Vec<String> {
     body.and_then(Value::as_object)
         .map(|o| {
             o.keys()
-                .filter(|k| !matches!(k.as_str(), "id" | "type" | "scope" | "@context"))
+                .filter(|k| *k != "@context" && !antares_model::is_meta(k))
                 .cloned()
                 .collect()
         })
@@ -626,7 +702,7 @@ fn prep_create(item: &Value, ctx: &antares_jsonld::Context, ts: &str) -> Result<
     let obj = item
         .as_object()
         .ok_or_else(|| NgsiError::BadRequestData("entity must be an object".into()))?;
-    let mut expanded = expand_entity(obj, ctx, ExpandOpts::default())?;
+    let mut expanded = expand_entity(obj, ctx, expand_opts(BatchMode::Create))?;
     let id = antares_jsonld::new_entity_id(&expanded)?.to_owned();
     stamp_new(&mut expanded, ts);
     Ok((id, expanded))
@@ -642,18 +718,7 @@ fn prep_write(
     let obj = item
         .as_object()
         .ok_or_else(|| NgsiError::BadRequestData("entity must be an object".into()))?;
-    let fragment_ok = mode == BatchMode::Merge;
-    let expanded = expand_entity(
-        obj,
-        ctx,
-        ExpandOpts {
-            fragment: false,
-            allow_null: fragment_ok,
-            merge: fragment_ok,
-            temporal: false,
-            ..Default::default()
-        },
-    )?;
+    let expanded = expand_entity(obj, ctx, expand_opts(mode))?;
     let id = antares_jsonld::expanded_id(&expanded)?.to_owned();
     Ok((id, expanded))
 }
@@ -703,11 +768,17 @@ fn replacement(src: &Value, doc: &Value, ts: &str) -> Value {
 fn append_new_instances(doc: &mut Value, expanded: &Value, ts: &str) -> Result<bool, NgsiError> {
     let mut skipped = false;
     let target = antares_store::stored_object(doc)?;
-    for (k, v) in antares_jsonld::expanded_object(expanded)? {
-        if matches!(
-            k.as_str(),
-            "id" | "type" | "scope" | "createdAt" | "modifiedAt"
-        ) {
+    let members = antares_jsonld::expanded_object(expanded)?;
+    // 4.22: an Entity member; noOverwrite keeps the one stored
+    if let Some(v) = members.get("expiresAt") {
+        if target.contains_key("expiresAt") {
+            skipped = true;
+        } else {
+            crate::entities::set_expires_at(target, v);
+        }
+    }
+    for (k, v) in members {
+        if antares_model::is_meta(k) {
             continue;
         }
         // stamped as every other write path stamps a new instance
@@ -752,11 +823,11 @@ fn ngsi_of(e: ApiError) -> NgsiError {
         ApiError::Overloaded(_) => {
             NgsiError::InternalError(antares_model::error::DB_OVERLOADED.into())
         }
-        // The policy gate runs once per request, before the array is
-        // touched, so a refusal is the whole array's 403 and never one
-        // entry's — this arm is exhaustiveness, not a path. If a per-item
-        // gate is ever added, 422 is the nearest thing Table 6.3.2-1 has:
-        // the entry was refused, and the reason travels with it.
+        // The policy gate decides each member before the array is touched
+        // (BatchRun::decide) and reports a refused one with the AccessDenied
+        // problem itself, so no item error reaches here as Denied — this arm
+        // is exhaustiveness, not a path. 422 is the nearest thing Table
+        // 6.3.2-1 has: the entry was refused, and the reason travels with it.
         ApiError::Denied(why) => NgsiError::OperationNotSupported(why),
     }
 }

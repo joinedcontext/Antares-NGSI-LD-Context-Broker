@@ -88,6 +88,121 @@ pub fn present_registration(doc: &Value, ctx: &Context, sys_attrs: bool) -> Valu
     Value::Object(out)
 }
 
+/// The `contextSourceInfo` keys the broker itself processes (4.3.6.6): they
+/// shape a forward and carry no credential, so a read shows their values.
+const CSI_PROCESSED: [&str; 4] = [
+    "jsonldContext",
+    "contentType",
+    "accept",
+    "ngsildConformance",
+];
+
+/// Whether a reader is shown this `contextSourceInfo` pair's value as stored:
+/// a processed key, or the instruction to copy the triggering request's header.
+fn csi_shown(pair: &Value) -> bool {
+    let key = pair.get("key").and_then(Value::as_str).unwrap_or_default();
+    CSI_PROCESSED.iter().any(|k| k.eq_ignore_ascii_case(key))
+        || pair.get("value").and_then(Value::as_str) == Some("urn:ngsi-ld:request")
+}
+
+/// `contextSourceInfo` carries the headers a forward is sent with (4.3.6.5,
+/// an Authorization header among them) and the endpoint may carry userinfo:
+/// no read and no Context Source Notification answers them. The keys stay,
+/// the values are [`crate::subscriptions::MASKED`], as for a Subscription's
+/// `receiverInfo`.
+pub(crate) fn mask_registration(doc: &mut Value) {
+    let Some(obj) = doc.as_object_mut() else {
+        return;
+    };
+    if let Some(ep) = obj.get_mut("endpoint") {
+        if let Some(masked) = ep.as_str().and_then(crate::subscriptions::masked_uri) {
+            *ep = Value::String(masked);
+        }
+    }
+    let pairs = obj
+        .get_mut("contextSourceInfo")
+        .and_then(Value::as_array_mut);
+    for pair in pairs.into_iter().flatten() {
+        if csi_shown(pair) {
+            continue;
+        }
+        if let Some(v) = pair.get_mut("value") {
+            *v = Value::String(crate::subscriptions::MASKED.into());
+        }
+    }
+}
+
+/// A client that reads a Registration and writes it back sends the masked
+/// values it was answered: such a value keeps the one stored under the same
+/// key, and the masked endpoint keeps the stored endpoint. A stored
+/// credential stays with its endpoint: sent beside another endpoint it is
+/// refused, or an update-right holder could redirect it. A fragment that
+/// moves the endpoint and leaves `contextSourceInfo` out is refused while a
+/// credential is stored, for the same reason: the merge would keep it.
+pub(crate) fn keep_masked_registration(
+    fragment: &mut Map<String, Value>,
+    stored: &Map<String, Value>,
+) -> Result<(), antares_model::NgsiError> {
+    use crate::subscriptions::{masked_uri, MASKED};
+    let refuse = |what: &str| {
+        Err(antares_model::NgsiError::BadRequestData(format!(
+            "{what}: a masked value cannot move to another endpoint: send the credential again"
+        )))
+    };
+    let stored_ep = stored.get("endpoint").and_then(Value::as_str);
+    if let Some(ep) = fragment.get_mut("endpoint") {
+        match (stored_ep, ep.as_str()) {
+            (Some(held), Some(sent)) if masked_uri(held).as_deref() == Some(sent) => {
+                *ep = Value::String(held.to_owned());
+            }
+            (_, Some(sent)) if masked_uri(sent).is_some_and(|m| m == sent) => {
+                return refuse("endpoint");
+            }
+            _ => {}
+        }
+    }
+    let moved = fragment
+        .get("endpoint")
+        .is_some_and(|e| e.as_str() != stored_ep);
+    let held = stored
+        .get("contextSourceInfo")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // a merge keeps the stored members the fragment leaves out, so the
+    // stored credentials would be sent to the new endpoint
+    if moved
+        && !fragment.contains_key("contextSourceInfo")
+        && held.iter().any(|pair| !csi_shown(pair))
+    {
+        return Err(antares_model::NgsiError::BadRequestData(
+            "contextSourceInfo: a stored credential cannot move to another endpoint: \
+             send contextSourceInfo with the endpoint"
+                .into(),
+        ));
+    }
+    let pairs = fragment
+        .get_mut("contextSourceInfo")
+        .and_then(Value::as_array_mut);
+    for pair in pairs.into_iter().flatten() {
+        if pair.get("value").and_then(Value::as_str) != Some(MASKED) {
+            continue;
+        }
+        let previous = held
+            .iter()
+            .find(|h| h.get("key") == pair.get("key"))
+            .and_then(|h| h.get("value"))
+            .cloned();
+        if let (Some(previous), Some(v)) = (previous, pair.get_mut("value")) {
+            if moved {
+                return refuse("contextSourceInfo");
+            }
+            *v = previous;
+        }
+    }
+    Ok(())
+}
+
 /// 5.10.2.4 temporal matching against observationInterval/managementInterval.
 pub(crate) fn temporal_interval_matches(doc: &Value, tq: &crate::temporalq::TemporalQ) -> bool {
     let key = if tq.timeproperty == "observedAt" {
@@ -103,16 +218,17 @@ pub(crate) fn temporal_interval_matches(doc: &Value, tq: &crate::temporalq::Temp
     let dt = antares_model::dt_key;
     let start = dt(iv.get("startAt").and_then(Value::as_str).unwrap_or(""));
     let end = iv.get("endAt").and_then(Value::as_str).map(dt); // open-ended when absent
-    match tq.timerel.as_str() {
+    match tq.timerel {
         // interval contains times before/after timeAt (037_09, 047_10/11)
-        "before" => start < dt(&tq.time_at),
-        "after" => end.is_none_or(|e| e > dt(&tq.time_at)),
-        "between" => {
+        crate::temporalq::Timerel::Before => start < dt(&tq.time_at),
+        crate::temporalq::Timerel::After => end.is_none_or(|e| e > dt(&tq.time_at)),
+        crate::temporalq::Timerel::Between => {
             // overlap between [timeAt, endTimeAt] and the interval
             let qe = dt(tq.end_time_at.as_deref().unwrap_or(&tq.time_at));
             dt(&tq.time_at) <= end.unwrap_or_else(|| "9999".into()) && qe >= start
         }
-        _ => true,
+        // a bare timeproperty names no interval to compare
+        crate::temporalq::Timerel::Any => true,
     }
 }
 
@@ -227,10 +343,19 @@ pub fn matching_infos<'a>(spec: &CsrSpec, doc: &'a Value, ctx: &Context) -> Vec<
 /// 5.10.2.4: the context source filter (csf, 4.9) evaluates over the
 /// registration document's own Context Source Properties — its members are
 /// wrapped as Property instances so the shared 4.9 evaluator applies.
+/// It reads the Registration as a reader is answered it
+/// ([`mask_registration`]): a filter cannot tell apart what a read masks.
 pub(crate) fn csf_matches(csf: &antares_ql::QNode, reg: &Value, ctx: &Context) -> bool {
     let Some(obj) = reg.as_object() else {
         return false;
     };
+    let mut shown = Value::Object(
+        ["endpoint", "contextSourceInfo"]
+            .into_iter()
+            .filter_map(|k| Some((k.to_owned(), obj.get(k)?.clone())))
+            .collect(),
+    );
+    mask_registration(&mut shown);
     let mut pseudo = Map::new();
     pseudo.insert("id".into(), obj.get("id").cloned().unwrap_or(Value::Null));
     pseudo.insert(
@@ -245,6 +370,7 @@ pub(crate) fn csf_matches(csf: &antares_ql::QNode, reg: &Value, ctx: &Context) -
         {
             continue;
         }
+        let v = shown.get(k).unwrap_or(v);
         // a Context Source Property stored in attribute form (5.2.9) is an
         // instance already — only bare scalars need the Property wrap
         let inst = match v {
@@ -302,7 +428,9 @@ pub fn csr_matches_subscription(sub: &Value, reg: &Value, ctx: &Context) -> bool
                 }
             }
             if let Ok(Some(t)) = crate::temporalq::TemporalQ::from_params(&params, false) {
-                if t.timerel != "any" && !temporal_interval_matches(reg, &t) {
+                if t.timerel != crate::temporalq::Timerel::Any
+                    && !temporal_interval_matches(reg, &t)
+                {
                     return false;
                 }
             }
@@ -322,7 +450,7 @@ pub fn csr_matches_subscription(sub: &Value, reg: &Value, ctx: &Context) -> bool
             };
             match reg.get(&member) {
                 Some(geom) => {
-                    if !gq.matches_geometry(geom) {
+                    if !gq.may_match_in(geom) {
                         return false;
                     }
                 }
@@ -347,7 +475,10 @@ pub fn csr_matches_subscription(sub: &Value, reg: &Value, ctx: &Context) -> bool
 }
 
 /// Build the 5.12 spec for a csource subscription (5.11.2.4): entities
-/// selectors + watchedAttributes ∪ notification.attributes.
+/// selectors + watchedAttributes ∪ notification.attributes. 5.11.7: "If
+/// either the watched Attributes or the Attributes in the notification are
+/// not present or of length 0, all possible Attributes … match", so the
+/// attribute dimension restricts only when both name Attributes.
 pub fn spec_for_subscription(sub: &Value) -> CsrSpec {
     let mut spec = CsrSpec::default();
     if let Some(es) = sub.get("entities").and_then(Value::as_array) {
@@ -384,24 +515,20 @@ pub fn spec_for_subscription(sub: &Value) -> CsrSpec {
             spec.id_pattern = Some(patterns.join("|")).filter(|p| !p.is_empty());
         }
     }
-    let mut attrs: Vec<String> = sub
-        .get("watchedAttributes")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(na) = sub
-        .get("notification")
-        .and_then(|n| n.get("attributes"))
-        .and_then(Value::as_array)
-    {
-        attrs.extend(na.iter().filter_map(Value::as_str).map(str::to_owned));
-    }
-    if !attrs.is_empty() {
+    let names = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut attrs = names(sub.get("watchedAttributes"));
+    let notified = names(sub.get("notification").and_then(|n| n.get("attributes")));
+    if !attrs.is_empty() && !notified.is_empty() {
+        attrs.extend(notified);
         spec.attrs = Some(attrs);
     }
     spec
@@ -508,6 +635,48 @@ mod tests {
         assert!(csf_matches(&named, &reg, &ctx), "a property still matches");
     }
 
+    /// A csf reads a Registration as a read answers it: the endpoint's
+    /// userinfo and the unprocessed `contextSourceInfo` values are masked,
+    /// so no filter tells two Registrations apart by them. The endpoint's
+    /// host and path and a processed key still match.
+    #[test]
+    fn csf_reads_the_masked_credentials_only() {
+        let ctx = Loader::new().core();
+        let reg = |user: &str, token: &str| {
+            json!({
+                "id": "urn:ngsi-ld:ContextSourceRegistration:m",
+                "type": "ContextSourceRegistration",
+                "information": [{"entities": [{"type": "Car"}]}],
+                "endpoint": format!("http://{user}:pw@a.example.com/ld"),
+                "contextSourceInfo": [
+                    {"key": "Authorization", "value": token},
+                    {"key": "jsonldContext", "value": "http://ctx.example.com/c.jsonld"}
+                ]
+            })
+        };
+        let (alice, bob) = (reg("alice", "Bearer a1"), reg("bob", "Bearer b2"));
+        for q in [
+            "endpoint~=\"alice\"",
+            "endpoint~=\"^http://a\"",
+            "contextSourceInfo~=\"a1\"",
+            "contextSourceInfo==\"Bearer a1\"",
+        ] {
+            let csf = antares_ql::parse_q(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+            assert_eq!(
+                csf_matches(&csf, &alice, &ctx),
+                csf_matches(&csf, &bob, &ctx),
+                "{q} tells the credentials apart"
+            );
+        }
+        for q in [
+            "endpoint~=\"a\\.example\\.com/ld$\"",
+            "contextSourceInfo==\"http://ctx.example.com/c.jsonld\"",
+        ] {
+            let csf = antares_ql::parse_q(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+            assert!(csf_matches(&csf, &alice, &ctx), "{q}");
+        }
+    }
+
     #[test]
     fn clause_12_4_2_geoq_geoproperty_matches_observation_space() {
         let ctx = Loader::new().core();
@@ -553,6 +722,38 @@ mod tests {
         assert!(
             !csr_matches_subscription(&sub(Some("operationSpace")), &reg, &ctx),
             "a member the registration lacks matches nothing"
+        );
+    }
+
+    /// 5.11.7: the attributes restrict the match only when both the watched
+    /// Attributes and the notification's name some; otherwise every
+    /// Attribute of a fitting registration matches.
+    #[test]
+    fn watched_attributes_alone_do_not_restrict_the_registration_match() {
+        let ctx = Loader::new().core();
+        let reg = json!({
+            "id": "urn:ngsi-ld:ContextSourceRegistration:color",
+            "type": "ContextSourceRegistration",
+            "information": [{
+                "entities": [{"type": "https://uri.etsi.org/ngsi-ld/default-context/Car"}],
+                "propertyNames": ["https://uri.etsi.org/ngsi-ld/default-context/color"]
+            }],
+            "endpoint": "http://a.example.com"
+        });
+        let watched = json!({"entities": [{"type": "https://uri.etsi.org/ngsi-ld/default-context/Car"}],
+            "watchedAttributes": ["https://uri.etsi.org/ngsi-ld/default-context/speed"]});
+        assert!(spec_for_subscription(&watched).attrs.is_none());
+        assert!(
+            csr_matches_subscription(&watched, &reg, &ctx),
+            "no notification attributes: every Attribute matches"
+        );
+        let both = json!({"entities": [{"type": "https://uri.etsi.org/ngsi-ld/default-context/Car"}],
+            "watchedAttributes": ["https://uri.etsi.org/ngsi-ld/default-context/speed"],
+            "notification": {"attributes": ["https://uri.etsi.org/ngsi-ld/default-context/brand"]}});
+        assert_eq!(spec_for_subscription(&both).attrs.map(|a| a.len()), Some(2));
+        assert!(
+            !csr_matches_subscription(&both, &reg, &ctx),
+            "both name Attributes, none of them the registered one"
         );
     }
 

@@ -76,7 +76,7 @@ async fn snapshot_over_a_vehicle(st: &AppState, tenant: &[(&str, &str)], id: &st
         "snapshotQueries": [{"type": "Query", "entities": [{"type": "Vehicle"}]}]})
     .to_string();
     let (s, h, b) = send_h(st, "POST", "/ngsi-ld/v1/snapshots", Some(snap), tenant).await;
-    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
     let loc = h.get("Location").unwrap().to_str().unwrap().to_owned();
     for _ in 0..100 * antares_api::state::slow_factor() {
         let (s, _, body) = send_h(st, "GET", &loc, None, tenant).await;

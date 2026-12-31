@@ -5,10 +5,10 @@
 //! approximations this file used to carry are retired).
 //!
 //! The query geometry is parsed ONCE at construction; targets are parsed per
-//! evaluation. `near` is the metric minimum distance between the two
-//! geometries (`min_distance_m`: local equirectangular projection, so
-//! closest-point selection is metric and extended reference/target
-//! geometries measure from their true closest points); the small
+//! evaluation. `near` is metric (local equirectangular projection):
+//! `minDistance` measures between the true closest points of the two
+//! geometries, `maxDistance` asks for the whole target within the buffer
+//! (`within_buffer`); the small
 //! equirectangular residual vs PostGIS `ST_DWithin` on geography is the
 //! remaining documented ceiling (the SQL path is the metric authority).
 //! Known ceiling: per-call relate without a prepared edge index — a
@@ -142,22 +142,61 @@ const DEG_M: f64 = 111_319.490_793;
 /// authority; geodesic segment distance if a geo TP ever demands exactness.
 fn min_distance_m(a: &geo_types::Geometry<f64>, b: &geo_types::Geometry<f64>) -> f64 {
     use geo::algorithm::line_measures::{Distance, Euclidean};
-    use geo::algorithm::{BoundingRect, MapCoords};
-    let mid_lat =
-        |g: &geo_types::Geometry<f64>| g.bounding_rect().map(|r| (r.min().y + r.max().y) / 2.0);
-    let (Some(la), Some(lb)) = (mid_lat(a), mid_lat(b)) else {
+    match in_metres(a, b) {
+        Some((a, b)) => Euclidean.distance(&a, &b),
         // A geometry with no position has no bounding box. RFC 7946 3.1:
         // "GeoJSON processors MAY interpret Geometry objects with empty
         // `coordinates` arrays as null objects" — nothing is near a null
         // object, and reading the absent box as the origin made an empty
         // stored geometry match every `near` query in the tenant.
-        return f64::INFINITY;
-    };
-    let lat0 = (la + lb) / 2.0;
+        None => f64::INFINITY,
+    }
+}
+
+/// Both geometries in metres on the shared local equirectangular projection;
+/// `None` when one of them has no position.
+fn in_metres(
+    a: &geo_types::Geometry<f64>,
+    b: &geo_types::Geometry<f64>,
+) -> Option<(geo_types::Geometry<f64>, geo_types::Geometry<f64>)> {
+    use geo::algorithm::{BoundingRect, MapCoords};
+    let mid_lat =
+        |g: &geo_types::Geometry<f64>| g.bounding_rect().map(|r| (r.min().y + r.max().y) / 2.0);
+    let lat0 = (mid_lat(a)? + mid_lat(b)?) / 2.0;
     let k = lat0.to_radians().cos().max(1e-9);
-    let proj =
-        |g: &geo_types::Geometry<f64>| g.map_coords(|c| geo_types::Coord { x: c.x * k, y: c.y });
-    Euclidean.distance(&proj(a), &proj(b)) * DEG_M
+    let proj = |g: &geo_types::Geometry<f64>| {
+        g.map_coords(|c| geo_types::Coord {
+            x: c.x * k * DEG_M,
+            y: c.y * DEG_M,
+        })
+    };
+    Some((proj(a), proj(b)))
+}
+
+/// 4.10 maxDistance: the whole target lies within the buffer of `m` metres
+/// round the reference, its edge included. A target only partly inside is
+/// not within it.
+fn within_buffer(
+    reference: &geo_types::Geometry<f64>,
+    target: &geo_types::Geometry<f64>,
+    m: f64,
+) -> bool {
+    use geo::algorithm::line_measures::{Distance, Euclidean};
+    use geo::algorithm::{Buffer, CoordsIter};
+    use geo_types::Geometry::{MultiPoint, Point};
+    let Some((r, t)) = in_metres(reference, target) else {
+        return false;
+    };
+    let vertices_in = t
+        .coords_iter()
+        .all(|c| Euclidean.distance(&Point(c.into()), &r) <= m);
+    // The distance to a single point grows outwards, so a shape whose vertices
+    // are in range is in range as a whole. Round any other reference an edge or
+    // the inside of the target can leave the buffer between them.
+    vertices_in
+        && (matches!(t, Point(_) | MultiPoint(_))
+            || matches!(r, Point(_))
+            || t.relate(&r.buffer(m)).is_coveredby())
 }
 
 /// GeoJSON `{type, coordinates}` → geo_types. 4.7.2 admits a geometry only
@@ -197,6 +236,11 @@ impl GeoQuery {
         // 4.10 PositiveNumber: RFC 8259 Number "excluding the 'minus' symbol
         // and excluding the number 0".
         let positive = |v: &str, name: &str| -> Result<f64, NgsiError> {
+            // the RFC 8259 grammar first: a float parse also takes `+5`,
+            // `.5` and `5.`, none of which is a JSON Number
+            if !crate::is_json_number(v) {
+                return Err(bad(format!("invalid {name} {v:?}")));
+            }
             let n = v
                 .parse::<f64>()
                 .map_err(|_| bad(format!("invalid {name} {v:?}")))?;
@@ -336,12 +380,11 @@ impl GeoQuery {
         let q = &self.query_geom;
         match &self.rel {
             Georel::Near { max, min } => {
-                // 4.10: metric minimum distance between the geometries;
-                // maxDistance = within the (closed) buffer => d <= max;
+                // 4.10: maxDistance = WITHIN the (closed) buffer;
                 // minDistance = DISJOINT with the buffer — boundary contact
                 // is not disjoint => strictly d > min.
-                let d = min_distance_m(q, &target);
-                max.is_none_or(|m| d <= m) && min.is_none_or(|m| d > m)
+                max.is_none_or(|m| within_buffer(q, &target, m))
+                    && min.is_none_or(|m| min_distance_m(q, &target) > m)
             }
             Georel::Equals => {
                 // literal-identical geometry is equal even when the ring is
@@ -355,6 +398,44 @@ impl GeoQuery {
             Georel::Intersects => target.relate(q).is_intersects(),
             Georel::Disjoint => !target.relate(q).is_intersects(),
             Georel::Overlaps => target.relate(q).is_overlaps(),
+        }
+    }
+
+    /// The query against the area a Context Source Registration covers. TS
+    /// 104 175 12.3.3.4: it matches "if the location directly matches or if
+    /// the location possibly contains locations that would match the
+    /// geoquery". Contact with the edge counts as possible: one source asked
+    /// for nothing costs less than one left out.
+    pub fn may_match_in(&self, area: &Value) -> bool {
+        if self.matches_geometry(area) {
+            return true;
+        }
+        let (Some(t), Some(c)) = (
+            area.get("type").and_then(Value::as_str),
+            area.get("coordinates"),
+        ) else {
+            return false;
+        };
+        let Ok(area) = parse_geometry(t, c) else {
+            return false;
+        };
+        // a Point contains no location but itself
+        if matches!(area, geo_types::Geometry::Point(_)) {
+            return false;
+        }
+        let q = &self.query_geom;
+        match &self.rel {
+            Georel::Near { max, min } => {
+                max.is_none_or(|m| min_distance_m(q, &area) <= m)
+                    && min.is_none_or(|m| {
+                        in_metres(q, &area).is_some() && !within_buffer(q, &area, m)
+                    })
+            }
+            Georel::Equals | Georel::Contains => q.relate(&area).is_coveredby(),
+            Georel::Within | Georel::Intersects | Georel::Overlaps => {
+                area.relate(q).is_intersects()
+            }
+            Georel::Disjoint => !area.relate(q).is_coveredby(),
         }
     }
 }
@@ -382,6 +463,54 @@ mod tests {
         let g = q("near;minDistance==1000", "Point", "[10,60]");
         assert!(g.matches_geometry(&geoval("Point", json!([10.0, 61.0]))));
         assert!(!g.matches_geometry(&geoval("Point", json!([10.0, 60.001]))));
+    }
+
+    /// TS 104 175 12.3.3.4: a registration matches when its area may hold a
+    /// location that matches, for each relationship; an area that cannot
+    /// does not.
+    #[test]
+    fn a_registered_area_matches_when_it_may_hold_a_matching_location() {
+        let square =
+            |x: f64, d: f64| json!([[[x, 0.0], [x + d, 0.0], [x + d, d], [x, d], [x, 0.0]]]);
+        let area = geoval("Polygon", square(0.0, 10.0));
+        let far = geoval("Polygon", square(50.0, 10.0));
+        let city = square(4.0, 1.0).to_string();
+        for (rel, gtype, coords) in [
+            ("near;maxDistance==5000", "Point", "[5,5]"),
+            ("within", "Polygon", city.as_str()),
+            ("intersects", "Polygon", city.as_str()),
+            ("overlaps", "Polygon", city.as_str()),
+            ("contains", "Point", "[5,5]"),
+            ("equals", "Point", "[5,5]"),
+        ] {
+            let g = q(rel, gtype, coords);
+            assert!(g.may_match_in(&area), "{rel}");
+            assert!(!g.may_match_in(&far), "{rel} far away");
+        }
+        // part of the area is farther than the minimum, or outside the polygon
+        let world = "[[[-1,-1],[20,-1],[20,20],[-1,20],[-1,-1]]]";
+        for (some, none) in [
+            (
+                q("near;minDistance==5000", "Point", "[5,5]"),
+                q("near;minDistance==5000000", "Point", "[5,5]"),
+            ),
+            (
+                q("disjoint", "Polygon", &city),
+                q("disjoint", "Polygon", world),
+            ),
+        ] {
+            assert!(some.may_match_in(&area), "{:?}", some.rel);
+            assert!(
+                !none.may_match_in(&geoval("Polygon", square(2.0, 3.0))),
+                "{:?}",
+                none.rel
+            );
+        }
+        // a Point is matched as itself
+        let edge = geoval("Point", json!([4.0, 0.5]));
+        assert!(!q("within", "Polygon", &city).may_match_in(&edge));
+        assert!(!q("near;maxDistance==5000", "Point", "[5,5]")
+            .may_match_in(&json!({"type": "Polygon"})));
     }
 
     /// A self-intersecting (bow-tie) query ring is evaluated, not refused: ETSI `019_11_06`
@@ -435,14 +564,44 @@ mod tests {
     #[test]
     fn clause_4_10_near_metric_closest_point_high_latitude() {
         let target = geoval("LineString", json!([[0.0, 85.6], [1.0, 85.0]]));
-        let g = q("near;maxDistance==20000", "Point", "[0,85]");
+        assert!(q("near;minDistance==5000", "Point", "[0,85]").matches_geometry(&target));
         assert!(
-            g.matches_geometry(&target),
+            !q("near;minDistance==20000", "Point", "[0,85]").matches_geometry(&target),
             "metric closest point is the lon-offset end (~9.7 km)"
         );
-        // ...but it is farther than 5 km — must NOT match
-        let g5 = q("near;maxDistance==5000", "Point", "[0,85]");
-        assert!(!g5.matches_geometry(&target));
+    }
+
+    /// 4.10 maxDistance: "it has to be within the buffer geometric object" —
+    /// the whole target, not its closest point (ETSI 019_48_16, 019_48_17).
+    #[test]
+    fn clause_4_10_max_distance_holds_for_the_whole_target() {
+        // the equator end is ~1.1 km away, the far end ~11 km
+        let line = geoval("LineString", json!([[0.01, 0.0], [0.1, 0.0]]));
+        assert!(!q("near;maxDistance==2000", "Point", "[0,0]").matches_geometry(&line));
+        assert!(q("near;maxDistance==12000", "Point", "[0,0]").matches_geometry(&line));
+        // round a polygon the reference is inside of
+        let ring = json!([[
+            [-0.1, -0.1],
+            [0.1, -0.1],
+            [0.1, 0.1],
+            [-0.1, 0.1],
+            [-0.1, -0.1]
+        ]]);
+        let square = geoval("Polygon", ring);
+        assert!(!q("near;maxDistance==12000", "Point", "[0,0]").matches_geometry(&square));
+        assert!(q("near;maxDistance==16000", "Point", "[0,0]").matches_geometry(&square));
+        // each end is near one of the points, the middle is ~5.5 km from both
+        let between = geoval("LineString", json!([[0.0, 0.0], [0.1, 0.0]]));
+        let ends = "[[0,0],[0.1,0]]";
+        assert!(!q("near;maxDistance==2000", "MultiPoint", ends).matches_geometry(&between));
+        assert!(q("near;maxDistance==6000", "MultiPoint", ends).matches_geometry(&between));
+        assert!(q("near;maxDistance==1", "LineString", ends).matches_geometry(&between));
+        // the ring is on the reference line, the inside is not
+        let outline = "[[-0.1,-0.1],[0.1,-0.1],[0.1,0.1],[-0.1,0.1],[-0.1,-0.1]]";
+        assert!(!q("near;maxDistance==2000", "LineString", outline).matches_geometry(&square));
+        // an empty geometry is near nothing
+        assert!(!q("near;maxDistance==2000", "Point", "[0,0]")
+            .matches_geometry(&geoval("MultiPoint", json!([]))));
     }
 
     #[test]
@@ -876,8 +1035,21 @@ mod clause_4_10_grammar {
                 "{rel} must be rejected"
             );
         }
-        // a positive number stays valid
+        // spellings a float parse takes and RFC 8259 does not
+        for rel in [
+            "near;maxDistance==+5",
+            "near;maxDistance==.5",
+            "near;maxDistance==5.",
+            "near;minDistance==05",
+        ] {
+            assert!(
+                GeoQuery::from_params(&params(rel)).is_err(),
+                "{rel} is not a JSON Number"
+            );
+        }
+        // a positive number stays valid, an exponent included
         assert!(GeoQuery::from_params(&params("near;maxDistance==0.5")).is_ok());
+        assert!(GeoQuery::from_params(&params("near;maxDistance==1e3")).is_ok());
     }
 
     /// 4.10 nearRel = nearOp andOp distance equal PositiveNumber — exactly

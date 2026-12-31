@@ -65,7 +65,10 @@ fn norm_entity_selectors(v: &Value, ctx: &Context) -> Result<Value, NgsiError> {
                     // Entities" — is not a term either: expanded,
                     // it becomes an IRI no entity carries and the
                     // subscription notifies nothing.
-                    if t == "*" || t.contains(['|', ',', ';', '(']) {
+                    if t != "*" {
+                        antares_ql::check_type_selection(t)?;
+                    }
+                    if crate::entities::is_type_selection(t) {
                         ne.insert("type".into(), ev.clone());
                     } else {
                         ne.insert("type".into(), Value::String(ctx.expand_key(t)));
@@ -136,9 +139,19 @@ fn norm_notification(v: &Value, ctx: &Context) -> Result<Value, NgsiError> {
     ] {
         nn.remove(k);
     }
-    if let Some(f) = n.get("format").and_then(Value::as_str) {
-        if !["normalized", "keyValues", "simplified", "concise"].contains(&f) {
-            return Err(bad(format!("invalid notification format {f:?}")));
+    if let Some(f) = n.get("format") {
+        if !f
+            .as_str()
+            .is_some_and(|f| ["normalized", "keyValues", "simplified", "concise"].contains(&f))
+        {
+            return Err(bad(format!("invalid notification format {f}")));
+        }
+    }
+    // Table 5.2.14.1-1: attributes, pick and omit are arrays; any other
+    // shape would be read as absent at delivery and notify every Attribute
+    for key in ["attributes", "pick", "omit"] {
+        if n.get(key).is_some_and(|v| !v.is_array()) {
+            return Err(bad(format!("notification.{key} must be an array (5.2.14)")));
         }
     }
     // Table 5.2.14.1-1 p.120: "showChanges cannot be true in case
@@ -564,7 +577,32 @@ fn norm_member(
             }
             out.insert(k.to_owned(), v.clone());
         }
-        "lang" | "subscriptionName" | "name" | "description" | "jsonldContext" | "datasetId" => {
+        // Table 5.2.12-1: Strings. A non-string stored here is read as an
+        // absent member at delivery (lang would filter nothing), so the
+        // Subscription would silently do something other than written.
+        "lang" | "subscriptionName" | "description" => {
+            if !v.is_string() {
+                return Err(bad(format!("{k} must be a string (5.2.12)")));
+            }
+            out.insert(k.to_owned(), v.clone());
+        }
+        // Table 5.2.12-1: String[], valid URIs or "@none" (4.5.5).
+        "datasetId" => {
+            let ok = v.as_array().is_some_and(|a| {
+                a.iter().all(|d| {
+                    d.as_str()
+                        .is_some_and(|d| d == "@none" || antares_model::EntityId::new(d).is_ok())
+                })
+            });
+            if !ok {
+                return Err(bad(
+                    "datasetId must be an array of URIs or \"@none\" (5.2.12)".into(),
+                ));
+            }
+            out.insert(k.to_owned(), v.clone());
+        }
+        // jsonldContext is checked against the loader in check_jsonld_context
+        "name" | "jsonldContext" => {
             out.insert(k.to_owned(), v.clone());
         }
         // tolerant reader: keep unknown members
@@ -712,7 +750,7 @@ pub fn present_subscription(doc: &Value, ctx: &Context, sys_attrs: bool, csource
     }
     // default notificationTrigger surfaced on output (5.2.12; 028_06) —
     // entity subscriptions only, csource subs have no such default (5.11)
-    if !csource && !out.contains_key("notificationTrigger") && !out.contains_key("timeInterval") {
+    if !csource && !out.contains_key("notificationTrigger") {
         out.insert(
             "notificationTrigger".into(),
             serde_json::json!(["attributeCreated", "attributeUpdated"]),
@@ -740,12 +778,12 @@ pub fn present_subscription(doc: &Value, ctx: &Context, sys_attrs: bool, csource
 }
 
 /// What a read answers in place of each `endpoint.receiverInfo` value.
-const MASKED: &str = "***";
+pub(crate) const MASKED: &str = "***";
 
 /// `receiverInfo` carries the credentials a notification is sent with (6.3.8: each pair is a
 /// header, the Authorization header the example). No read answers them: the keys stay, the
 /// values are [`MASKED`].
-fn mask_receiver_info(notification: &mut Map<String, Value>) {
+pub(crate) fn mask_receiver_info(notification: &mut Map<String, Value>) {
     // 7.2 userinfo in the endpoint URI is a credential too.
     if let Some(uri) = notification
         .get_mut("endpoint")
@@ -768,7 +806,7 @@ fn mask_receiver_info(notification: &mut Map<String, Value>) {
 
 /// The endpoint URI with its userinfo replaced by [`MASKED`]; `None` when it
 /// carries none.
-fn masked_uri(uri: &str) -> Option<String> {
+pub(crate) fn masked_uri(uri: &str) -> Option<String> {
     let bare = antares_notifier::redact_userinfo(uri);
     if bare == uri {
         return None;
@@ -782,7 +820,7 @@ fn masked_uri(uri: &str) -> Option<String> {
 /// key instead of overwriting it; a key the stored endpoint lacks keeps the literal value.
 /// The stored credential stays with the stored URI: a masked value under a stored key beside
 /// another URI is refused, or an update-right holder could redirect the credential.
-fn keep_masked_receiver_info(
+pub(crate) fn keep_masked_receiver_info(
     fragment: &mut Map<String, Value>,
     stored: &Map<String, Value>,
 ) -> Result<(), NgsiError> {
@@ -799,8 +837,20 @@ fn keep_masked_receiver_info(
             .and_then(|n| n.get_mut("endpoint"))
             .and_then(|e| e.get_mut("uri")),
     ) {
-        if masked_uri(stored_uri).as_deref() == uri.as_str() {
-            *uri = Value::String(stored_uri.to_owned());
+        match (masked_uri(stored_uri), uri.as_str()) {
+            (Some(masked), Some(sent)) if masked == sent => {
+                *uri = Value::String(stored_uri.to_owned());
+            }
+            // The masked userinfo it was answered, beside another URI: the
+            // stored credential cannot follow it there (as a masked
+            // receiverInfo value below cannot), and stored as it came it
+            // was sent as a user literally named `***`.
+            (Some(_), Some(sent)) if masked_uri(sent).is_some_and(|m| m == sent) => {
+                return Err(NgsiError::BadRequestData(
+                    "endpoint.uri: a masked userinfo cannot move to another uri: send the credential again".into(),
+                ));
+            }
+            _ => {}
         }
     }
     let held = stored
@@ -1041,6 +1091,15 @@ pub async fn create(
         ))
         .into());
     }
+    // TS 104 175 9.7: a copy of this broker's own Subscription, come back
+    // round a loop of registrations. Kept, it would notify every change a
+    // second time.
+    if crate::federation::via_loop(
+        headers,
+        &crate::federation::alias_for(&st.host_alias, &tenant),
+    ) {
+        return Ok(crate::federation::loop_508(&tenant));
+    }
     let ts = now_iso();
     norm.insert("createdAt".into(), Value::String(ts.clone()));
     norm.insert("modifiedAt".into(), Value::String(ts.clone()));
@@ -1082,35 +1141,28 @@ pub async fn create(
         if let Some(url) = one_url {
             norm.insert("jsonldContext".into(), Value::String(url));
         } else {
-            // 5.13.2.4: "a locally unique identifier (URI)"
-            let local_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-            let url = format!("{}/{local_id}", crate::contexts::base_url(headers));
-            st.store
-                .context_put(
-                    Some(&tenant),
-                    &local_id,
-                    serde_json::json!({
-                        "url": url,
-                        "localId": local_id,
-                        "kind": "ImplicitlyCreated",
-                        "createdAt": ts,
-                        // owned by the tenant whose subscription created it
-                        "owner": tenant.as_str(),
-                        "body": {"@context": parsed.ctx.source.clone()},
-                    }),
+            // hosted as a read hosts one: one content-addressed row per
+            // distinct @context of the Tenant, under the Tenant's cap, so a
+            // refused or repeated create adds no row
+            let hosted =
+                crate::contexts::linkable(st, &tenant, &parsed.ctx, crate::negotiate::Accept::Json)
+                    .await?;
+            let Some(url) = hosted.source.as_str() else {
+                return Err(NgsiError::TooManyResults(
+                    "the Tenant holds the most ImplicitlyCreated @contexts it may; \
+                     name the Subscription's @context by URL"
+                        .into(),
                 )
-                .await?;
-            st.loader
-                .put_local_for(&tenant, url.clone(), parsed.ctx.source.clone())
-                .await;
-            norm.insert("jsonldContext".into(), Value::String(url));
+                .into());
+            };
+            norm.insert("jsonldContext".into(), Value::String(url.to_owned()));
         }
     }
     let doc = Value::Object(norm);
     if !st.store.create(&tenant, kind, &id, doc.clone()).await? {
         return Err(NgsiError::AlreadyExists(format!("subscription {id} already exists")).into());
     }
-    st.sub_changed(&tenant, kind, &id, Some(&doc));
+    st.sub_changed(&tenant, kind, &id, Some(&doc)).await;
     if kind == Kind::Subscription {
         // 5.8.1.4: a distributed Subscription creates its internal Context
         // Source Registration Subscription (consumer half)
@@ -1327,7 +1379,7 @@ pub async fn update(
             }
             if st.sub_sync.is_some() {
                 let doc = st.store.get(&tenant, kind, id).await?;
-                st.sub_changed(&tenant, kind, id, doc.as_ref());
+                st.sub_changed(&tenant, kind, id, doc.as_ref()).await;
             }
             if kind == Kind::Subscription {
                 // 5.8.2.4: the CSR subscription and the mapped remote
@@ -1355,7 +1407,7 @@ pub async fn delete(
     let clause = clause_on(st, &tenant, kind, id, "5.8.5", "5.11.6").await?;
     gate!(st, &tenant, headers, clause, ids: &[id]).await?;
     if st.store.delete(&tenant, kind, id).await? {
-        st.sub_changed(&tenant, kind, id, None);
+        st.sub_changed(&tenant, kind, id, None).await;
         if kind == Kind::Subscription {
             // 5.8.5.4: forward the delete to every mapped Context Source
             // and drop the internal CSR subscription (5.11.6)
@@ -1482,7 +1534,7 @@ pub(crate) async fn sweep_expired_socket_subscriptions(st: &AppState, tenant: &T
             .await
             .unwrap_or(false)
         {
-            st.sub_changed(tenant, Kind::Subscription, &id, None);
+            st.sub_changed(tenant, Kind::Subscription, &id, None).await;
             crate::distsub::on_subscription_deleted(st, tenant, &id).await;
             n = n.saturating_add(1);
         }
@@ -1494,6 +1546,7 @@ pub(crate) async fn sweep_expired_socket_subscriptions(st: &AppState, tenant: &T
 mod tests {
     use super::*;
     use antares_jsonld::Loader;
+    use antares_model::datetime::DateTimeExt;
     use serde_json::json;
 
     fn receiver_info(pairs: Value) -> Map<String, Value> {
@@ -1581,6 +1634,36 @@ mod tests {
             .unwrap_or_default();
         mask_receiver_info(&mut plain);
         assert_eq!(plain["endpoint"]["uri"], "http://h/n");
+    }
+
+    /// The masked userinfo of a read, written back beside another host or
+    /// path, cannot carry the stored credential there: refused, as a masked
+    /// receiverInfo value beside another uri is. It used to be stored as it
+    /// came, and notifications went out as a user named `***`. A URI the
+    /// client spells with its own userinfo, and a stored URI without any,
+    /// are left alone.
+    #[test]
+    fn a_masked_uri_userinfo_does_not_follow_a_new_uri() {
+        let at = |uri: &str| {
+            json!({"notification": {"endpoint": {"uri": uri}}})
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let stored = at("http://u:secret@h1/n");
+        for moved in ["http://***@h2/n", "http://***@h1/other"] {
+            let refused = keep_masked_receiver_info(&mut at(moved), &stored);
+            let detail = refused.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(detail.starts_with("endpoint.uri:"), "{moved}: {detail}");
+            assert!(!detail.contains("secret"), "{detail}");
+        }
+        let mut own = at("http://v:new@h2/n");
+        assert!(keep_masked_receiver_info(&mut own, &stored).is_ok());
+        assert_eq!(own, at("http://v:new@h2/n"));
+        let mut kept = at("http://***@h1/n");
+        assert!(keep_masked_receiver_info(&mut kept, &stored).is_ok());
+        assert_eq!(kept, stored);
+        assert!(keep_masked_receiver_info(&mut at("http://***@h2/n"), &at("http://h1/n")).is_ok());
     }
 
     /// Table 5.2.33-1 `type`: "To indicate a request for all Entities (with
@@ -1880,6 +1963,45 @@ mod tests {
         }
     }
 
+    /// Table 5.2.12-1 / 5.2.14.1-1: a member of the wrong type is refused
+    /// at creation rather than stored and read as absent at delivery.
+    #[test]
+    fn clause_5_2_12_typed_members_refuse_another_type() {
+        let ep = json!({"uri": "http://localhost:1111/notify"});
+        for (member, v) in [
+            ("lang", json!(5)),
+            ("subscriptionName", json!(["x"])),
+            ("description", json!({})),
+            ("datasetId", json!("urn:ngsi-ld:Dataset:a")),
+            ("datasetId", json!(["not a uri"])),
+            ("datasetId", json!([7])),
+            ("notification", json!({"endpoint": ep, "format": 7})),
+            (
+                "notification",
+                json!({"endpoint": ep, "attributes": "speed"}),
+            ),
+            ("notification", json!({"endpoint": ep, "pick": "speed"})),
+            (
+                "notification",
+                json!({"endpoint": ep, "omit": {"speed": 1}}),
+            ),
+        ] {
+            assert!(
+                norm(&sub(json!({member: v.clone()}))).is_err(),
+                "{member}: {v} is refused (5.2.12)"
+            );
+        }
+        for (member, v) in [
+            ("lang", json!("fr")),
+            ("subscriptionName", json!("one")),
+            ("description", json!("two")),
+            ("datasetId", json!(["urn:ngsi-ld:Dataset:a", "@none"])),
+        ] {
+            let out = norm(&sub(json!({member: v.clone()}))).expect("accepted");
+            assert_eq!(out[member], v, "{member} is stored as given");
+        }
+    }
+
     // ---------- 5.2.12 read-only and internal members ----------
 
     /// 5.8.6: the @context governing a Subscription's notifications is the
@@ -2067,8 +2189,11 @@ mod tests {
             norm(&sub(json!({"expiresAt": "2099-01-01T00:00:00,500Z"}))).is_ok(),
             "a comma fraction separator is legal (4.6.3)"
         );
-        let soon = (chrono::Utc::now() + chrono::Duration::seconds(30))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let soon = (time::OffsetDateTime::now_utc() + time::Duration::seconds(30))
+            .replace_nanosecond(0)
+            .expect("0 is a nanosecond")
+            .to_utc_millis()
+            .replace(".000Z", "Z");
         assert!(
             norm(&sub(json!({ "expiresAt": soon }))).is_ok(),
             "a whole-second DateTime 30s ahead is in the future: {soon}"
@@ -2528,11 +2653,10 @@ mod tests {
         );
         let mut periodic = base.clone();
         periodic["timeInterval"] = json!(30);
-        assert!(
-            present_subscription(&periodic, &ctx, false, false)
-                .get("notificationTrigger")
-                .is_none(),
-            "a periodic subscription has no attribute triggers"
+        assert_eq!(
+            present_subscription(&periodic, &ctx, false, false)["notificationTrigger"],
+            json!(["attributeCreated", "attributeUpdated"]),
+            "the default is stated on a periodic subscription too"
         );
     }
 }

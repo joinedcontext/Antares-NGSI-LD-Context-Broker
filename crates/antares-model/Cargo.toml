@@ -17,6 +17,7 @@ categories = ["data-structures", "parser-implementations"]
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+time = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true
