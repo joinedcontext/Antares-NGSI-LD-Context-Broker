@@ -22,8 +22,8 @@ of `full` (`dev/check-source.sh`) enforce the table:
   before the grid starts.
 - A release tag is created only after the whole grid is green, then is
   never moved and never deleted.
-- `main` rejects every update except the release run's, and rejects
-  force pushes and deletion.
+- `main` rejects force pushes and deletion. The release run moves it;
+  nobody pushes to it by hand.
 
 `dev` is the default branch on purpose. A new pull request targets it
 without anyone choosing, and the scheduled workflows (`full` twice a
